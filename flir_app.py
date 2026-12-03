@@ -17,17 +17,19 @@ import cv2
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QComboBox, QCheckBox, QFrame,
-    QSizePolicy, QSlider, QGroupBox, QScrollArea, QDialog, QTabWidget,
-    QFormLayout,
+    QSizePolicy, QSlider, QGroupBox, QScrollArea,
 )
-from PyQt6.QtCore import Qt, QTimer, pyqtSignal, QPoint
-from PyQt6.QtGui import QImage, QPixmap, QFont, QPainter, QPen, QColor, QBrush
+from PyQt6.QtCore import Qt, QTimer
+from PyQt6.QtGui import QImage, QPixmap, QFont
 import qdarkstyle
 
 from flir_calib import FlirCalibration
-from flir_protocol import RosebudFrame, format_duration_ms, telemetry_display_rows
+from flir_protocol import RosebudFrame
 from flir_usb import FlirUsbStreamer
 from iap2 import format_charging_state
+from gui_telemetry import VospiTelemetryDialog
+from gui_video import VideoLabel
+from gui_xypad import XYPadWidget
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -79,203 +81,6 @@ def generate_ironbow_lut() -> np.ndarray:
     return lut
 
 IRONBOW_LUT = generate_ironbow_lut()
-
-
-class VospiTelemetryDialog(QDialog):
-    """Non-modal live view of decoded VoSPI Rows A/B.
-
-    Builds the form once, then only updates changed value labels at ~4 Hz so
-    the main viewer FPS is not tanked by QWidget churn.
-    """
-
-    _GROUP_TITLES = {"A": "Row A — Sensor", "B": "Row B — Gen 1 (partly identified)"}
-    _GROUP_ORDER = ("A", "B")
-    _MIN_INTERVAL_S = 0.25
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self.setWindowTitle("VoSPI Telemetry")
-        self.setMinimumSize(520, 560)
-        self.resize(560, 640)
-        self.setModal(False)
-
-        layout = QVBoxLayout(self)
-        self.hint = QLabel("Waiting for frames…")
-        self.hint.setWordWrap(True)
-        layout.addWidget(self.hint)
-
-        self.tabs = QTabWidget()
-        layout.addWidget(self.tabs)
-
-        self._value_labels: dict[tuple[str, str], QLabel] = {}
-        self._last_values: dict[tuple[str, str], str] = {}
-        self._built = False
-        self._last_update_monotonic = 0.0
-        self.use_celsius = True
-
-    def _ensure_fields(self, rows: list) -> None:
-        if self._built:
-            return
-        forms: dict[str, QFormLayout] = {}
-        for group in self._GROUP_ORDER:
-            page = QWidget()
-            form = QFormLayout(page)
-            form.setContentsMargins(12, 12, 12, 12)
-            form.setSpacing(8)
-            form.setLabelAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop)
-            forms[group] = form
-            scroll = QScrollArea()
-            scroll.setWidgetResizable(True)
-            scroll.setFrameShape(QFrame.Shape.NoFrame)
-            scroll.setWidget(page)
-            self.tabs.addTab(scroll, self._GROUP_TITLES.get(group, f"Row {group}"))
-
-        for group, field, _value in rows:
-            form = forms.get(group)
-            if form is None:
-                continue
-            value_lbl = QLabel("—")
-            value_lbl.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
-            value_lbl.setWordWrap(True)
-            form.addRow(f"{field}:", value_lbl)
-            self._value_labels[(group, field)] = value_lbl
-        self._built = True
-
-    def update_from_frame(
-        self,
-        frame: Optional[RosebudFrame],
-        force: bool = False,
-        use_celsius: Optional[bool] = None,
-    ) -> None:
-        if use_celsius is not None and bool(use_celsius) != self.use_celsius:
-            self.use_celsius = bool(use_celsius)
-            self._last_values.clear()
-            force = True
-        elif use_celsius is not None:
-            self.use_celsius = bool(use_celsius)
-
-        now = time.monotonic()
-        if (
-            not force
-            and self._built
-            and (now - self._last_update_monotonic) < self._MIN_INTERVAL_S
-        ):
-            return
-
-        if frame is None or not frame.telemetry:
-            self.hint.setText("Waiting for frames…")
-            return
-
-        rows = telemetry_display_rows(frame.telemetry, use_celsius=self.use_celsius)
-        if not rows:
-            self.hint.setText("Frame has no decoded VoSPI telemetry yet.")
-            return
-
-        self._ensure_fields(rows)
-        self._last_update_monotonic = now
-
-        row_a = frame.telemetry.get("row_a") or {}
-        up_ms = int(row_a.get("uptime_ms", 0))
-        self.hint.setText(
-            f"Frame #{frame.sequence}  ·  "
-            f"Lepton frame {row_a.get('frame_counter', '--')}  ·  "
-            f"uptime {format_duration_ms(up_ms)}"
-        )
-
-        for group, field, value in rows:
-            key = (group, field)
-            if self._last_values.get(key) == value:
-                continue
-            self._last_values[key] = value
-            lbl = self._value_labels.get(key)
-            if lbl is not None:
-                lbl.setText(value)
-
-
-class XYPadWidget(QWidget):
-    positionChanged = pyqtSignal(int, int)
-
-    def __init__(self, parent=None, min_val=-50, max_val=50):
-        super().__init__(parent)
-        self.setMinimumSize(120, 120)
-        self.min_val = min_val
-        self.max_val = max_val
-        
-        self._x = 0
-        self._y = 0
-        
-        self.setCursor(Qt.CursorShape.CrossCursor)
-
-    def value_x(self):
-        return self._x
-
-    def value_y(self):
-        return self._y
-
-    def setValue(self, x, y):
-        self._x = max(self.min_val, min(self.max_val, x))
-        self._y = max(self.min_val, min(self.max_val, y))
-        self.update()
-
-    def _update_from_mouse(self, pos: QPoint):
-        w = self.width() - 1
-        h = self.height() - 1
-        px = max(0, min(w, pos.x()))
-        py = max(0, min(h, pos.y()))
-        
-        lx = self.min_val + (px / w) * (self.max_val - self.min_val)
-        ly = self.min_val + (py / h) * (self.max_val - self.min_val)
-        
-        self._x = int(lx)
-        self._y = int(ly)
-        
-        self.positionChanged.emit(self._x, self._y)
-        self.update()
-
-    def mousePressEvent(self, event):
-        if event.button() == Qt.MouseButton.LeftButton:
-            self._update_from_mouse(event.pos())
-        if event.button() == Qt.MouseButton.RightButton:
-            self._update_from_mouse(QPoint(self.width() // 2, self.height() // 2))
-            self.positionChanged.emit(0, 0)
-
-    def mouseMoveEvent(self, event):
-        if event.buttons() & Qt.MouseButton.LeftButton:
-            self._update_from_mouse(event.pos())
-
-    def paintEvent(self, event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        
-        painter.fillRect(self.rect(), QColor("#1e1e1e"))
-        
-        painter.setPen(QPen(QColor("#333333"), 1, Qt.PenStyle.DashLine))
-        painter.drawLine(self.width() // 2, 0, self.width() // 2, self.height())
-        painter.drawLine(0, self.height() // 2, self.width(), self.height() // 2)
-        
-        w = self.width() - 1
-        h = self.height() - 1
-        px = int((self._x - self.min_val) / (self.max_val - self.min_val) * w)
-        py = int((self._y - self.min_val) / (self.max_val - self.min_val) * h)
-        
-        painter.setPen(QPen(QColor("#ffffff"), 2))
-        painter.setBrush(QBrush(QColor("#4caf50")))
-        painter.drawEllipse(QPoint(px, py), 6, 6)
-
-class VideoLabel(QLabel):
-    mouse_moved = pyqtSignal(int, int)
-    
-    def __init__(self):
-        super().__init__()
-        self.setMouseTracking(True)
-        self.setCursor(Qt.CursorShape.CrossCursor)
-        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.setMinimumSize(1, 1)
-        
-    def mouseMoveEvent(self, event):
-        pos = event.pos()
-        # Map label coordinates to image coordinates if scaled
-        self.mouse_moved.emit(pos.x(), pos.y())
 
 
 class FlirViewerApp(QMainWindow):

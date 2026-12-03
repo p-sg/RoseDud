@@ -332,7 +332,7 @@ def telemetry_display_rows(
         if row_a.get("module_serial_reported"):
             add("A", "Module serial", row_a.get("module_serial_hex", ""))
         else:
-            add("A", "Module serial", "not reported (module sent zeros)")
+            add("A", "Module serial", "not reported (module sent empty response)")
         add("A", "Software revision", row_a.get("software_revision", ""))
         add("A", "FPA temperature",
             f"{temp(row_a.get('fpa_temp_k'))}  ·  {row_a.get('fpa_temp_counts', 0)} counts")
@@ -361,7 +361,7 @@ def telemetry_display_rows(
             add("B", "RBFO (words 3-10)",
                 f"R={rbfo['R']}  B={rbfo['B']:.3f}  F={rbfo['F']:.3f}  O={rbfo['O']:.3f}{copy_note}")
         else:
-            add("B", "RBFO (words 3-10)", "not reported (all zeros)")
+            add("B", "RBFO (words 3-10)", "not reported (empty response)")
         if row_b.get("shutter_temp_at_last_ffc_is_placeholder"):
             shutter = "no FFC yet (300.00 K placeholder)"
         else:
