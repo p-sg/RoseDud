@@ -17,10 +17,10 @@ import cv2
 from PyQt6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QComboBox, QCheckBox, QFrame,
-    QSizePolicy, QSlider, QGroupBox, QScrollArea,
+    QSizePolicy, QSlider, QGroupBox, QScrollArea, QSplitter,
 )
-from PyQt6.QtCore import Qt, QTimer
-from PyQt6.QtGui import QImage, QPixmap, QFont
+from PyQt6.QtCore import Qt, QTimer, QSettings
+from PyQt6.QtGui import QImage, QPixmap, QFont, QIcon
 import qdarkstyle
 
 from flir_calib import FlirCalibration
@@ -32,6 +32,9 @@ from gui_video import VideoLabel
 from gui_xypad import XYPadWidget
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
+ASSETS_DIR = os.path.join(APP_DIR, "assets")
+SIDEBAR_MIN_WIDTH = 240
+SIDEBAR_DEFAULT_WIDTH = 290
 
 logger = logging.getLogger("rosedud.app")
 
@@ -85,11 +88,14 @@ IRONBOW_LUT = generate_ironbow_lut()
 
 class FlirViewerApp(QMainWindow):
     def __init__(self, streamer: FlirUsbStreamer, calib: FlirCalibration,
-                 snapshot_dir: Optional[str] = None):
+                 snapshot_dir: Optional[str] = None,
+                 settings: Optional[QSettings] = None):
         super().__init__()
         self.streamer = streamer
         self.calib = calib
         self.snapshot_dir = snapshot_dir or os.path.join(APP_DIR, "snapshots")
+        # Window geometry and splitter position persist between runs.
+        self.settings = settings if settings is not None else QSettings("RoseDud", "RoseDud")
 
         self.setWindowTitle("RoseDud - FLIR ONE Gen 1 Thermal Viewer")
         self.resize(1024, 768)
@@ -116,7 +122,14 @@ class FlirViewerApp(QMainWindow):
         self.fps_counter = 0
         self.current_fps = 0.0
         
+        # Redraw only when a new frame arrives or something that affects the picture
+        # changes; the poll timer runs faster than the camera (~8.5 fps).
+        self._last_render_key = None
+        self._last_telemetry_update = 0.0
+        self._ffc_banner_state = None
+
         self._setup_ui()
+        self._restore_layout()
         
         # Streaming Timer
         self.timer = QTimer(self)
@@ -130,8 +143,15 @@ class FlirViewerApp(QMainWindow):
         main_layout.setContentsMargins(10, 10, 10, 10)
         main_layout.setSpacing(10)
         
+        # Draggable divider between the viewer (left) and the sidebar (right).
+        self.splitter = QSplitter(Qt.Orientation.Horizontal)
+        self.splitter.setChildrenCollapsible(False)
+        self.splitter.setHandleWidth(8)
+        main_layout.addWidget(self.splitter)
+
         # Left Side: Video Canvas with Overlay Layout
-        video_layout = QVBoxLayout()
+        video_widget = QWidget()
+        video_layout = QVBoxLayout(video_widget)
         video_layout.setContentsMargins(0, 0, 0, 0)
         
         self.lbl_calib_warning = QLabel("")
@@ -141,26 +161,35 @@ class FlirViewerApp(QMainWindow):
         video_layout.addWidget(self.lbl_calib_warning)
         
         self.video_label = VideoLabel()
-        self.video_label.setStyleSheet("background-color: black; border: 1px solid #444;")
+        # Transparent and borderless: space the scaled image does not fill shows the
+        # window's own theme background instead of black bars.
+        self.video_label.setStyleSheet(
+            "background-color: transparent; border: none; padding: 0px; margin: 0px;"
+        )
         self.video_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored)
         self.video_label.mouse_moved.connect(self._on_mouse_move)
         video_layout.addWidget(self.video_label, stretch=1)
         
-        main_layout.addLayout(video_layout, stretch=3)
+        self.splitter.addWidget(video_widget)
         
         # Right Side: Sidebar Scroll Area
         scroll_area = QScrollArea()
         scroll_area.setWidgetResizable(True)
-        scroll_area.setFixedWidth(290)
+        scroll_area.setMinimumWidth(SIDEBAR_MIN_WIDTH)
         scroll_area.setFrameShape(QFrame.Shape.NoFrame)
         scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.sidebar = scroll_area
         
         sidebar_frame = QWidget()
         sidebar_layout = QVBoxLayout(sidebar_frame)
         sidebar_layout.setContentsMargins(5, 5, 5, 5)
         sidebar_layout.setAlignment(Qt.AlignmentFlag.AlignTop)
         scroll_area.setWidget(sidebar_frame)
-        main_layout.addWidget(scroll_area, stretch=0)
+        self.splitter.addWidget(scroll_area)
+        # The video column takes the extra space when the window is resized.
+        self.splitter.setStretchFactor(0, 1)
+        self.splitter.setStretchFactor(1, 0)
+        self.splitter.setSizes([max(1, self.width() - SIDEBAR_DEFAULT_WIDTH), SIDEBAR_DEFAULT_WIDTH])
         
         # Settings
         lbl_font = QFont("Segoe UI", 10, QFont.Weight.Bold)
@@ -286,6 +315,19 @@ class FlirViewerApp(QMainWindow):
         
         sidebar_layout.addStretch()
 
+    def _restore_layout(self) -> None:
+        geometry = self.settings.value("window/geometry")
+        if geometry is not None:
+            self.restoreGeometry(geometry)
+        splitter_state = self.settings.value("window/splitter")
+        if splitter_state is not None:
+            self.splitter.restoreState(splitter_state)
+
+    def _save_layout(self) -> None:
+        self.settings.setValue("window/geometry", self.saveGeometry())
+        self.settings.setValue("window/splitter", self.splitter.saveState())
+        self.settings.sync()
+
     def _on_msx_pad_changed(self, x, y):
         self.msx_offset_x = x
         self.msx_offset_y = y
@@ -374,8 +416,20 @@ class FlirViewerApp(QMainWindow):
         fused = np.clip(thermal_color.astype(np.float32) * (1.0 - 0.5 * edge_3c) + (edge_3c * 255.0 * 0.4), 0, 255).astype(np.uint8)
         return fused
 
+    def _render_key(self) -> tuple:
+        """Everything besides the frame that changes the rendered picture."""
+        size = self.video_label.size()
+        return (
+            self.view_mode_idx, self.colormap_idx, self.temp_unit_celsius,
+            self.show_crosshairs, self.alpha_blend_weight,
+            self.msx_offset_x, self.msx_offset_y,
+            self.cursor_x, self.cursor_y, size.width(), size.height(),
+            self.calib.emissivity, self.calib.reflected_temp_k,
+        )
+
     def _update_frame(self):
-        frame = self.streamer.get_latest_frame(timeout=0.01)
+        # Non-blocking: the poll timer must not stall the GUI thread waiting for USB.
+        frame = self.streamer.get_latest_frame(timeout=0)
         self._new_frame = frame is not None
         if frame is not None:
             self.current_frame = frame
@@ -390,18 +444,38 @@ class FlirViewerApp(QMainWindow):
                 self.lbl_fps.setText(f"FPS: {self.current_fps:.1f}")
 
         if self.current_frame is not None:
-            rendered_view = self._render_cv2(self.current_frame)
-            # Convert BGR to RGB for PyQt
-            rgb_image = cv2.cvtColor(rendered_view, cv2.COLOR_BGR2RGB)
-            h, w, ch = rgb_image.shape
-            bytes_per_line = ch * w
-            q_img = QImage(rgb_image.data, w, h, bytes_per_line, QImage.Format.Format_RGB888)
-            pix = QPixmap.fromImage(q_img)
-            # Scale pixmap to fit the video_label while keeping aspect ratio
-            scaled_pix = pix.scaled(self.video_label.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
-            self.video_label.setPixmap(scaled_pix)
-            
-        self._update_telemetry(self.current_frame)
+            key = self._render_key()
+            if self._new_frame or key != self._last_render_key:
+                self._last_render_key = key
+                self._display_canvas(self._render_cv2(self.current_frame))
+
+        # Text labels follow the frame; battery/sled info arrives without frames,
+        # so also refresh twice a second.
+        now = time.monotonic()
+        if self._new_frame or now - self._last_telemetry_update >= 0.5:
+            self._last_telemetry_update = now
+            self._update_telemetry(self.current_frame)
+
+    def _display_canvas(self, rendered_view: np.ndarray) -> None:
+        # Convert BGR to RGB for PyQt
+        rgb_image = cv2.cvtColor(rendered_view, cv2.COLOR_BGR2RGB)
+        h, w, ch = rgb_image.shape
+        bytes_per_line = ch * w
+        q_img = QImage(rgb_image.data, w, h, bytes_per_line, QImage.Format.Format_RGB888)
+        pix = QPixmap.fromImage(q_img)
+        # Scale pixmap to fit the video_label while keeping aspect ratio; the label
+        # centers it (the cursor mapping in _on_mouse_move relies on that).
+        scaled_pix = pix.scaled(self.video_label.size(), Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation)
+        self.video_label.setPixmap(scaled_pix)
+
+    def _thermal_pixel(self, cursor_x: int, cursor_y: int) -> Tuple[int, int]:
+        """Canvas cursor position -> (x, y) in the 60x80 rotated thermal image."""
+        # In side-by-side mode the right half is the visual image; map it
+        # back onto the same thermal pixel as the left half.
+        img_x = cursor_x % 480
+        thm_px_x = int(np.clip(img_x / (480.0 / 60.0), 0, 59))
+        thm_px_y = int(np.clip(cursor_y / (640.0 / 80.0), 0, 79))
+        return thm_px_x, thm_px_y
 
     def _render_cv2(self, frame: RosebudFrame) -> np.ndarray:
         temp_c = cv2.rotate(frame.thermal_celsius, cv2.ROTATE_90_CLOCKWISE)
@@ -409,8 +483,12 @@ class FlirViewerApp(QMainWindow):
         
         frame_min = float(np.min(temp_c))
         frame_max = float(np.max(temp_c))
-        self.t_min_smooth = 0.85 * self.t_min_smooth + 0.15 * frame_min
-        self.t_max_smooth = 0.85 * self.t_max_smooth + 0.15 * frame_max
+        # Smooth the color range once per camera frame (re-renders of the same frame,
+        # e.g. on mouse moves, leave it alone). 0.3/frame matches the old feel, when
+        # the range was nudged by 0.15 on every ~2.5 UI redraws per frame.
+        if self._new_frame:
+            self.t_min_smooth = 0.7 * self.t_min_smooth + 0.3 * frame_min
+            self.t_max_smooth = 0.7 * self.t_max_smooth + 0.3 * frame_max
         
         thermal_80x60 = self._apply_colormap(temp_c, self.t_min_smooth, self.t_max_smooth)
         thermal_upscaled = cv2.resize(thermal_80x60, (480, 640), interpolation=cv2.INTER_CUBIC)
@@ -476,11 +554,7 @@ class FlirViewerApp(QMainWindow):
         self._update_ffc_shutter_prompt(frame)
 
         if 0 <= self.cursor_x < active_w and 0 <= self.cursor_y < active_h:
-            # In side-by-side mode the right half is the visual image; map it
-            # back onto the same thermal pixel as the left half.
-            img_x = self.cursor_x % 480
-            thm_px_x = int(np.clip(img_x / (480.0 / 60.0), 0, 59))
-            thm_px_y = int(np.clip(self.cursor_y / (640.0 / 80.0), 0, 79))
+            thm_px_x, thm_px_y = self._thermal_pixel(self.cursor_x, self.cursor_y)
             spot_temp = temp_c[thm_px_y, thm_px_x]
             
             cv2.drawMarker(main_canvas, (self.cursor_x, self.cursor_y), (0, 255, 0), cv2.MARKER_TILTED_CROSS, 20, 2)
@@ -507,27 +581,30 @@ class FlirViewerApp(QMainWindow):
         in_progress = "PROGRESS" in ffc
         radiometric = any(s in ffc for s in ("VALID", "APPROX"))
 
-        warn = self.lbl_calib_warning
         if closed and (in_progress or not radiometric):
-            warn.setText("CALIBRATING... KEEP SHUTTER CLOSED")
-            warn.setStyleSheet(
-                "color: white; background-color: #c62828; padding: 5px; border-radius: 5px;"
-            )
-            warn.show()
+            state = ("CALIBRATING... KEEP SHUTTER CLOSED", "#c62828")
         elif closed and radiometric:
-            warn.setText("CALIBRATION COMPLETE - YOU MAY OPEN THE SHUTTER")
-            warn.setStyleSheet(
-                "color: white; background-color: #2e7d32; padding: 5px; border-radius: 5px;"
-            )
-            warn.show()
+            state = ("CALIBRATION COMPLETE - YOU MAY OPEN THE SHUTTER", "#2e7d32")
         elif desired or invalid or not frame.temps_calibrated:
-            warn.setText("CALIBRATION NEEDED - SLIDE THE SHUTTER CLOSED")
-            warn.setStyleSheet(
-                "color: white; background-color: #ef6c00; padding: 5px; border-radius: 5px;"
-            )
-            warn.show()
+            state = ("CALIBRATION NEEDED - SLIDE THE SHUTTER CLOSED", "#ef6c00")
         else:
+            state = None
+
+        # Only touch the widget when the banner changes: setStyleSheet re-polishes
+        # the label and is costly at the UI redraw rate.
+        if state == self._ffc_banner_state:
+            return
+        self._ffc_banner_state = state
+        warn = self.lbl_calib_warning
+        if state is None:
             warn.hide()
+            return
+        text, color = state
+        warn.setText(text)
+        warn.setStyleSheet(
+            f"color: white; background-color: {color}; padding: 5px; border-radius: 5px;"
+        )
+        warn.show()
 
     def _draw_crosshair(self, img: np.ndarray, pt: Tuple[int, int], color: Tuple[int, int, int], label: str) -> None:
         x, y = pt
@@ -698,6 +775,7 @@ class FlirViewerApp(QMainWindow):
         logger.info(f"[Snapshot Saved]: {csv_path}, {thm_path}")
 
     def closeEvent(self, event):
+        self._save_layout()
         self.streamer.stop()
         super().closeEvent(event)
 
@@ -734,9 +812,46 @@ def configure_logging(verbose: bool = False) -> int:
     return level
 
 
+def app_icon_path() -> Optional[str]:
+    """The app icon next to this script (.ico on Windows, .png elsewhere), or None."""
+    names = ("rosedud.ico", "rosedud.png") if sys.platform == "win32" else ("rosedud.png",)
+    for name in names:
+        path = os.path.join(ASSETS_DIR, name)
+        if os.path.isfile(path):
+            return path
+    return None
+
+
+def apply_app_icon(app: QApplication) -> bool:
+    """Set the icon for every window (main, telemetry dialog, Alt-Tab). False if missing."""
+    path = app_icon_path()
+    if path is None:
+        return False
+    icon = QIcon(path)
+    if icon.isNull():
+        return False
+    app.setWindowIcon(icon)
+    return True
+
+
+def set_windows_app_id() -> None:
+    """Group the taskbar button under RoseDud's icon instead of python.exe's (Windows only)."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("RoseDud.Viewer")
+    except Exception:
+        pass
+
+
 def main():
     args = parse_args()
     configure_logging(args.verbose)
+    # The frames are tiny (80x60 thermal, 640x480 visual): OpenCV's default pool (one
+    # worker per CPU) burns far more CPU coordinating than it saves.
+    cv2.setNumThreads(1)
+    set_windows_app_id()
     
     if not os.path.exists(args.calib):
         logger.info(f"[Notice]: calibration file not found at {args.calib}; using built-in defaults.")
@@ -762,6 +877,7 @@ def main():
     streamer.start()
             
     app = QApplication(sys.argv)
+    apply_app_icon(app)
     
     # Apply a nice modern dark theme using qdarkstyle
     app.setStyleSheet(qdarkstyle.load_stylesheet(qt_api='pyqt6'))
