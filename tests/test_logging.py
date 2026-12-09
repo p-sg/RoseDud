@@ -3,6 +3,7 @@
 import json
 import logging
 import queue
+import time
 
 import pytest
 
@@ -49,10 +50,11 @@ def _run_startup(packets: list) -> IAP2LinkManager:
     mgr.start()
     try:
         assert mgr.link_ready.wait(timeout=5.0)
-        for _ in range(200):
-            if mgr.sled_info is not None:
-                break
-            mgr.link_ready.wait(0.02)
+        # link_ready is already set here, so waiting on it again would not pause;
+        # poll with a real sleep so a busy machine still gets the full timeout.
+        deadline = time.monotonic() + 5.0
+        while mgr.sled_info is None and time.monotonic() < deadline:
+            time.sleep(0.02)
         assert mgr.sled_info == SAMPLE_SLED_INFO
     finally:
         mgr.running = False

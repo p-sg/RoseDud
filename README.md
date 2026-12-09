@@ -147,7 +147,7 @@ By default the console shows only connection status, notices and warnings. `--ve
 * **Palettes:** Ironbow, Inferno, Turbo, Jet, Hot, White-Hot, Black-Hot, Ocean.
 * **Spot metering:** hover readout plus automatic min, max and center markers. Readings are in °F by default; tick *Celsius Units* to switch.
 * **Shutter calibration:** when prompted, slide the shutter closed and hold it until the banner turns green, then release it. The Lepton recalibrates itself against the shutter. Until it has done so once after power-up, readings are marked *uncal* (see [docs §8.4](docs/DEVICE_AND_SYSTEM_ARCHITECTURE.md#84-shutter-based-offset-calibration-ffc)).
-* **Tuning:** an XY pad for visual/thermal parallax alignment, alpha weight, and emissivity and reflected-temperature sliders.
+* **Tuning:** visual/thermal alignment from the factory fusion values in `calib.rsc`, applied with a fusion-distance slider (needs the lens-correction map, `--lcf`; see [docs §8.6](docs/DEVICE_AND_SYSTEM_ARCHITECTURE.md#86-msx-style-edge-fusion--parallax)), an XY pad for fine trim, alpha weight, and emissivity and reflected-temperature sliders.
 * **Telemetry:** battery voltage, charge and charging state; shutter state and temperature; board, Lepton and firmware versions.
 * **Snapshots:** each one saves a thermal °C matrix (`.csv`), a colorized thermal image (`.png`) and the visual frame (`.jpg`).
 
@@ -210,7 +210,7 @@ python -m pytest tests
 
 ## 7. Contributing
 
-Bug reports, hardware photos and test results from other units (especially on Linux and macOS) are very welcome. The open problems are listed in [docs §9](docs/DEVICE_AND_SYSTEM_ARCHITECTURE.md#9-open-questions--ideas-for-contributors): factory fusion alignment, telemetry decoding, proper radiometric calibration, and a UVC firmware port.
+Bug reports, hardware photos and test results from other units (especially on Linux and macOS) are very welcome. The open problems are listed in [docs §9](docs/DEVICE_AND_SYSTEM_ARCHITECTURE.md#9-open-questions--ideas-for-contributors): checking the factory fusion alignment on more units, telemetry decoding, proper radiometric calibration, and a UVC firmware port.
 
 ---
 

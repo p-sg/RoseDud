@@ -30,6 +30,10 @@ import numpy as np
 MODE_AUTO = "auto"
 MODE_SHUTTER_OFFSET = "shutter_offset"
 
+# Object distances the fusion model accepts. FLIR's software refuses anything outside.
+FUSION_MIN_DISTANCE_M = 0.1
+FUSION_MAX_DISTANCE_M = 10.0
+
 
 class FlirCalibration:
     def __init__(
@@ -81,6 +85,7 @@ class FlirCalibration:
 
         # Optional geometric lens correction (experimental, see flir_lcf.py).
         self._lcf = None
+        self._lcf_affine: Optional[np.ndarray] = None
         self.lcf_enabled: bool = True
 
         if calib_rsc_path and os.path.exists(calib_rsc_path):
@@ -213,10 +218,24 @@ class FlirCalibration:
         from flir_lcf import LensCorrectionMap
 
         self._lcf = LensCorrectionMap.from_fff(path)
+        self._lcf_affine = None
+
+    @property
+    def lcf_loaded(self) -> bool:
+        return self._lcf is not None
 
     @property
     def lcf_active(self) -> bool:
         return self._lcf is not None and self.lcf_enabled
+
+    @property
+    def lcf_affine(self) -> Optional[np.ndarray]:
+        """Affine fit of the loaded lens-correction map (corrected -> raw portrait thermal pixels)."""
+        if self._lcf is None:
+            return None
+        if self._lcf_affine is None:
+            self._lcf_affine = self._lcf.affine_approximation()
+        return self._lcf_affine
 
     # ------------------------------------------------------------ conversion --
 
@@ -302,34 +321,71 @@ class FlirCalibration:
             return image
         return self._lcf.remap(image)
 
-    def get_fusion_affine_matrix(self, visual_shape: Tuple[int, int], thermal_shape: Tuple[int, int]) -> np.ndarray:
+    def fusion_pan(self, distance_m: Optional[float] = None) -> Tuple[int, int]:
         """
-        Computes the 2x3 affine transformation matrix to align the 640x480 visual camera
-        image onto the 80x60 thermal image using factory fusion calibration parameters.
+        Parallax pan (x, y) in visual pixels for an object ``distance_m`` meters away,
+        computed from the calib.rsc constants:
+            pan_x = trunc(C1X + C0X / d),   pan_y = trunc(C1Y + C0Y / d)
+        C1 is the fixed offset and C0 the distance term. The result is truncated toward
+        zero to whole pixels. None means the factory fusion distance. d is clamped to
+        [FUSION_MIN_DISTANCE_M, FUSION_MAX_DISTANCE_M], so math.inf gives the 10 m pan.
         """
-        import cv2
+        d = self.fusion_fix_distance if distance_m is None else float(distance_m)
+        if math.isnan(d) or not d > 0.0:
+            raise ValueError(f"fusion distance must be positive, got {distance_m!r}")
+        d = min(max(d, FUSION_MIN_DISTANCE_M), FUSION_MAX_DISTANCE_M)
+        return (int(self.fusion_c1x + self.fusion_c0x / d),
+                int(self.fusion_c1y + self.fusion_c0y / d))
+
+    def get_fusion_affine_matrix(
+        self,
+        visual_shape: Tuple[int, ...],
+        output_shape: Optional[Tuple[int, ...]] = None,
+        distance_m: Optional[float] = None,
+        *,
+        thermal_shape: Tuple[int, int] = (80, 60),
+        raw_from_corrected: Optional[np.ndarray] = None,
+    ) -> np.ndarray:
+        """
+        2x3 matrix for ``cv2.warpAffine(visual, M, (out_w, out_h))`` that puts the
+        visual image on the thermal canvas the way FLIR's software does.
+
+        The lens-corrected thermal frame shows the part of the visual image centered
+        on the visual center plus the pan, 1 / magnQuote of its size, turned by
+        rotAngle. For an output pixel p (cv2 pixel coordinates):
+            visual(p) = c + R ((r p - c) / magnQuote + pan)
+        with c = (vis_w / 2, vis_h / 2), r = vis_w / out_w (the width ratio, used for
+        both axes) and R = [[cos a, sin a], [-sin a, cos a]], a = rotAngle in radians.
+        The pan is fusion_pan(distance_m).
+
+        visual_shape / output_shape: (h, w, ...) in the orientation calib.rsc refers to
+        (portrait on the Gen 1); output_shape defaults to visual_shape.
+
+        The model places the visual image on the LENS-CORRECTED thermal image. For a
+        raw (uncorrected) thermal image, pass raw_from_corrected: the 2x3 affine from
+        corrected to raw thermal pixel coordinates (FlirCalibration.lcf_affine) of a
+        thermal frame of thermal_shape (h, w) that is stretched over the canvas.
+        """
         vis_h, vis_w = visual_shape[:2]
-        thm_h, thm_w = thermal_shape[:2]
-        
-        # Base scaling factor from visual resolution to thermal resolution
-        sx = thm_w / float(vis_w) * self.fusion_magnification
-        sy = thm_h / float(vis_h) * self.fusion_magnification
-        
-        # Center of visual image
-        center_x = vis_w / 2.0
-        center_y = vis_h / 2.0
-        
-        # Rotation matrix around visual center
-        rot_mat = cv2.getRotationMatrix2D((center_x, center_y), self.fusion_rotation_deg, 1.0)
-        
-        # Apply translation and scaling
-        # Offset translation derived from C0X, C1X, C1Y calibration
-        tx = (thm_w / 2.0) - (center_x * sx) + self.fusion_c0x
-        ty = (thm_h / 2.0) - (center_y * sy) + self.fusion_c1y
-        
-        m = np.array([
-            [rot_mat[0, 0] * sx, rot_mat[0, 1] * sx, tx],
-            [rot_mat[1, 0] * sy, rot_mat[1, 1] * sy, ty]
-        ], dtype=np.float32)
-        
-        return m
+        out_h, out_w = (output_shape or visual_shape)[:2]
+        pan = np.array(self.fusion_pan(distance_m), dtype=np.float64)
+
+        a = math.radians(self.fusion_rotation_deg)
+        rot = np.array([[math.cos(a), math.sin(a)], [-math.sin(a), math.cos(a)]])
+        r = vis_w / float(out_w)
+        z = float(self.fusion_magnification)
+        c = np.array([vis_w / 2.0, vis_h / 2.0])
+
+        out_to_vis = np.eye(3)
+        out_to_vis[:2, :2] = rot * (r / z)
+        out_to_vis[:2, 2] = c + rot @ (pan - c / z)
+        m = np.linalg.inv(out_to_vis)  # visual -> corrected canvas
+
+        if raw_from_corrected is not None:
+            thm_h, thm_w = thermal_shape[:2]
+            sx, sy = thm_w / float(out_w), thm_h / float(out_h)
+            # Canvas -> thermal pixels, with the two grids aligned at their outer edges.
+            canvas_to_thm = np.array([[sx, 0.0, 0.5 * sx - 0.5], [0.0, sy, 0.5 * sy - 0.5], [0.0, 0.0, 1.0]])
+            g = np.vstack([np.asarray(raw_from_corrected, dtype=np.float64).reshape(2, 3), [0.0, 0.0, 1.0]])
+            m = np.linalg.inv(canvas_to_thm) @ g @ canvas_to_thm @ m
+        return m[:2].astype(np.float32)
