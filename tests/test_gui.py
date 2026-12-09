@@ -277,3 +277,94 @@ def test_redraws_only_on_new_frame_or_change(viewer, monkeypatch):
     viewer.cb_view_mode.setCurrentIndex(2)        # control change -> render
     viewer._update_frame()
     assert len(renders) == 3
+
+
+def test_fusion_slider_maps_inverse_distance():
+    assert flir_app.fusion_distance_from_slider(100) == pytest.approx(3.0)
+    assert flir_app.fusion_distance_from_slider(flir_app.FUSION_SLIDER_MIN) == pytest.approx(10.0)
+    assert flir_app.fusion_distance_from_slider(flir_app.FUSION_SLIDER_MAX) == pytest.approx(0.1)
+    for d in (0.5, 1.0, 3.0):
+        assert flir_app.fusion_distance_from_slider(flir_app.fusion_slider_from_distance(d)) == pytest.approx(d)
+    assert flir_app.fusion_slider_from_distance(float("inf")) == flir_app.FUSION_SLIDER_MIN
+    assert flir_app.fusion_slider_from_distance(0.01) == flir_app.FUSION_SLIDER_MAX
+
+
+def _zoom_lcf(k: float):
+    """Synthetic LCF map: a zoom about the portrait frame center (corrected -> raw)."""
+    from flir_lcf import LensCorrectionMap
+
+    xs = np.arange(13) * 59 / 11
+    ys = np.arange(18) * 79 / 16
+    gx, gy = np.meshgrid(xs, ys)
+    return LensCorrectionMap((k - 1) * (gx - 29.5), (k - 1) * (gy - 39.5))
+
+
+@pytest.fixture
+def lcf_viewer(tmp_path):
+    app = QApplication.instance() or QApplication(sys.argv)
+    calib = FlirCalibration()
+    calib._lcf = _zoom_lcf(0.75)
+    v = FlirViewerApp(streamer=FlirUsbStreamer(calib=calib, mock_mode=True), calib=calib,
+                      snapshot_dir=str(tmp_path), settings=_temp_settings(tmp_path))
+    v.timer.stop()
+    v.show()
+    yield v
+    v.close()
+    app.processEvents()
+
+
+def test_factory_alignment_needs_the_lcf_map(viewer):
+    assert not viewer.fusion_factory
+    assert not viewer.chk_fusion_factory.isEnabled()
+    assert not viewer.slider_fusion_distance.isEnabled()
+    assert viewer._visual_alignment_matrix((640, 480, 3)) is None
+    viewer._on_msx_pad_changed(4, 2)
+    assert np.allclose(viewer._visual_alignment_matrix((640, 480, 3)), [[1, 0, 4], [0, 1, 2]])
+
+
+def test_fusion_distance_slider_drives_alignment(lcf_viewer):
+    viewer, calib = lcf_viewer, lcf_viewer.calib
+    assert viewer.fusion_factory and viewer.chk_fusion_factory.isEnabled()
+    assert viewer.fusion_distance_m == calib.fusion_fix_distance
+    assert viewer.slider_fusion_distance.value() == flir_app.fusion_slider_from_distance(calib.fusion_fix_distance)
+
+    viewer.slider_fusion_distance.setValue(600)
+    assert viewer.fusion_distance_m == pytest.approx(0.5)
+    assert "0.50 m" in viewer.lbl_fusion_distance.text()
+    # The LCF is active, so the thermal canvas is lens-corrected: model as is.
+    expected = calib.get_fusion_affine_matrix((640, 480, 3), (640, 480), 0.5)
+    assert np.allclose(viewer._visual_alignment_matrix((640, 480, 3)), expected)
+
+    # The XY pad is a trim on top of the factory model, in canvas pixels.
+    base = viewer._visual_alignment_matrix((640, 480, 3))
+    viewer._on_msx_pad_changed(5, -3)
+    trimmed = viewer._visual_alignment_matrix((640, 480, 3))
+    assert np.allclose(trimmed[:, :2], base[:, :2])
+    assert np.allclose(trimmed[:, 2] - base[:, 2], [5, -3])
+
+
+def test_alignment_uses_the_raw_grid_when_the_lcf_is_disabled(lcf_viewer):
+    calib = lcf_viewer.calib
+    calib.lcf_enabled = False
+    expected = calib.get_fusion_affine_matrix(
+        (640, 480, 3), (640, 480), lcf_viewer.fusion_distance_m,
+        thermal_shape=(80, 60), raw_from_corrected=calib.lcf_affine,
+    )
+    got = lcf_viewer._visual_alignment_matrix((640, 480, 3))
+    assert np.allclose(got, expected)
+    assert not np.allclose(got, calib.get_fusion_affine_matrix((640, 480, 3), (640, 480), lcf_viewer.fusion_distance_m))
+
+
+def test_factory_alignment_off_restores_manual_only(lcf_viewer):
+    viewer = lcf_viewer
+    viewer.chk_fusion_factory.setChecked(False)
+    assert not viewer.fusion_factory and not viewer.slider_fusion_distance.isEnabled()
+    assert viewer._visual_alignment_matrix((640, 480, 3)) is None
+    viewer._on_msx_pad_changed(4, 2)
+    assert np.allclose(viewer._visual_alignment_matrix((640, 480, 3)), [[1, 0, 4], [0, 1, 2]])
+
+
+def test_fusion_distance_is_part_of_render_key(lcf_viewer):
+    key = lcf_viewer._render_key()
+    lcf_viewer.slider_fusion_distance.setValue(300)
+    assert lcf_viewer._render_key() != key

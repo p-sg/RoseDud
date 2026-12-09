@@ -180,6 +180,21 @@ class LensCorrectionMap:
     def from_fff(cls, path: Union[str, Path]) -> "LensCorrectionMap":
         return cls.from_bytes(Path(path).read_bytes(), source=str(path))
 
+    def affine_approximation(self) -> np.ndarray:
+        """
+        Least-squares 2x3 affine fit of the field, mapping corrected portrait pixel
+        coordinates (x, y) to the raw portrait coordinates they sample, (x + dx, y + dy).
+        The Gen 1 map is close to affine (mostly a zoom and a small rotation), so this
+        relates the corrected and raw thermal grids without resampling the image.
+        """
+        ys, xs = np.indices(self.dx.shape, dtype=np.float64)
+        a = np.column_stack([xs.ravel(), ys.ravel(), np.ones(xs.size)])
+        rx = (xs + self.dx).ravel()
+        ry = (ys + self.dy).ravel()
+        cx, *_ = np.linalg.lstsq(a, rx, rcond=None)
+        cy, *_ = np.linalg.lstsq(a, ry, rcond=None)
+        return np.vstack([cx, cy])
+
     def remap_portrait(self, image: np.ndarray) -> np.ndarray:
         """Undistort a portrait (80 rows x 60 cols) image; keeps the input dtype."""
         import cv2

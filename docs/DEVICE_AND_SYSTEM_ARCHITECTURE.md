@@ -453,18 +453,37 @@ On the Gen 1 the map is mostly a zoom of about 1.34 × 1.39 (it keeps roughly x 
 The thermal and visual lenses sit a few millimeters apart, so the two images need aligning.
 
 What the app does today (`flir_app.py`, `_generate_msx_fusion`):
-1. Resizes the 640×480 visual frame to the upscaled thermal canvas.
+1. Places the 640×480 visual frame on the upscaled thermal canvas with FLIR's factory alignment below, plus a manual XY trim from the UI's XY pad.
 2. Takes a **Laplacian** edge map of its luminance, then scales and lightly blurs it.
 3. Darkens and brightens the colorized thermal image along those edges.
-4. Applies parallax correction as a **manual XY offset**, set with the UI's XY pad.
 
-`calib.rsc` also contains factory fusion constants. They are **extracted but not yet applied**. `FlirCalibration.get_fusion_affine_matrix` is a first attempt at using them, but it is not wired into the app:
+#### Factory alignment
+`calib.rsc` contains factory fusion constants. The model below is how FLIR's own software uses them; it was checked against live captures at 0.5, 1 and 1.2 m. `FlirCalibration.fusion_pan` and `FlirCalibration.get_fusion_affine_matrix` implement it.
+
+**Parallax pan.** For an object at distance *d* (meters), the pan in **visual pixels** is
+
+$$p_x = \operatorname{trunc}\left(C_{1X} + \frac{C_{0X}}{d}\right), \qquad p_y = \operatorname{trunc}\left(C_{1Y} + \frac{C_{0Y}}{d}\right)$$
+
+`C1` is the fixed offset and `C0` the distance term; the result is truncated toward zero. FLIR's software accepts 0.1 m ≤ *d* ≤ 10 m and starts at `fixFusionDistance`.
+
+**Placement.** The fusion output is the **lens-corrected** thermal frame (§8.5) stretched over a canvas. It shows the part of the visual image centered on the visual center plus the pan, 1/`magnQuote` of its size, turned by `rotAngle`. Output pixel **p** shows the visual point
+
+$$\mathbf{v}(\mathbf{p}) = \mathbf{c} + R\left(\frac{r\,\mathbf{p} - \mathbf{c}}{\texttt{magnQuote}} + \mathbf{p}_{\text{pan}}\right), \qquad R = \begin{pmatrix}\cos a & \sin a\\ -\sin a & \cos a\end{pmatrix}$$
+
+with **c** = (visual width / 2, visual height / 2), *r* = visual width / canvas width (the width ratio, used for both axes), *a* = `rotAngle` and pixel coordinates as in OpenCV (y down). Everything is in the portrait orientation the Gen 1 frames are shown in.
+
+Two consequences:
+* The magnification relates the visual image to the **lens-corrected** thermal frame. The lens correction itself zooms the raw frame by about 1.35–1.37 and turns it by about 0.4°, so on the raw frame the visual image needs almost no magnification or rotation.
+* With this unit's values, `C0Y` is 0, so the vertical pan does not depend on distance, and the horizontal pan changes by about 5 visual pixels between 0.5 m and 10 m.
+
+**In the app.** Factory alignment needs the lens-correction map (`--lcf`); without it the checkbox is disabled and only the manual trim applies, as before. While lens correction is active, the model is used as is. When the map is loaded but correction is switched off, the visual image is placed on the raw thermal grid through a least-squares affine fit of the map (`LensCorrectionMap.affine_approximation`), which is within about 0.4 thermal pixels RMS of the full map on the Gen 1. The **Fusion Distance** slider sets *d* (0.1 m to 10 m); **Factory Alignment** turns the model off, leaving only the manual trim.
 
 These are the values from one unit; other units may differ.
 
 | Key (`.calib.visual.fusion.leExFOL2.*`) | Value |
 | :--- | :--- |
 | `C0X` | −5.0744071 |
+| `C0Y` | 0 |
 | `C1X` | −17.791127 |
 | `C1Y` | −24.672901 |
 | `magnQuote` | 1.2822002 |
@@ -474,9 +493,9 @@ These are the values from one unit; other units may differ.
 ---
 
 ## 9. Open Questions & Ideas for Contributors
-* **Factory fusion alignment.** Work out how `C0X/C1X/C1Y/magnQuote/rotAngle` map onto an affine transform (and how the fusion distance changes it), then replace the manual XY pad.
+* **Factory fusion alignment.** The model in §8.6 matches captures at 0.5–1.2 m on one unit. Checks on other units, and at distances under 0.5 m where the horizontal pan changes most, would help.
 * **Radiometry.** Check the RBFO conversion (§8.2) against a blackbody or more reference temperatures, especially above room temperature, and measure how far readings drift between shutter cycles.
-* **Lens correction.** Decide whether the Gen 1 should use the LCF map at all, given its large crop, and confirm the portrait rotation direction (§8.5), for example by checking thermal/visual alignment.
+* **Lens correction.** The factory fusion model refers to the lens-corrected frame (§8.6), which supports applying the LCF map on the Gen 1 despite its crop. The portrait rotation direction (§8.5) is still unconfirmed.
 * **Lepton CCI.** Find out whether the config session can pass Lepton CCI commands through (for example, running an FFC while the user holds the shutter closed, or reading telemetry settings).
 * **Firmware route.** Replace `usbiap2_poc` in the initramfs with a standard Linux UVC gadget, so the case shows up as a normal webcam with no host software. This needs repacking the uImage and reflashing it over UART/U-Boot.
 * **Linux/macOS testing.** The libusb backend has seen far less testing than WinUSB.

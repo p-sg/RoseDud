@@ -50,6 +50,31 @@ COLORMAPS = [
     ("Ocean", cv2.COLORMAP_OCEAN)
 ]
 
+# Fusion distance slider: positions are inverse distance in steps of 1/300 m^-1, so
+# 30 = 10 m, 100 = 3 m, 3000 = 0.1 m (parallax grows with 1/d, so this spacing is even).
+# The ends match the distances FLIR's software accepts (FUSION_MIN/MAX_DISTANCE_M).
+FUSION_SLIDER_SCALE = 300
+FUSION_SLIDER_MIN = 30  # 10 m
+FUSION_SLIDER_MAX = 3000  # 0.1 m
+
+
+def fusion_distance_from_slider(value: int) -> float:
+    """Slider position -> object distance in meters."""
+    value = min(FUSION_SLIDER_MAX, max(FUSION_SLIDER_MIN, int(value)))
+    return FUSION_SLIDER_SCALE / float(value)
+
+
+def fusion_slider_from_distance(distance_m: float) -> int:
+    """Object distance in meters -> nearest slider position, clamped to the slider range."""
+    if not distance_m > 0:
+        return FUSION_SLIDER_MAX
+    return int(min(FUSION_SLIDER_MAX, max(FUSION_SLIDER_MIN, round(FUSION_SLIDER_SCALE / distance_m))))
+
+
+def format_distance(distance_m: float) -> str:
+    return f"{distance_m:.2f} m"
+
+
 VIEW_MODES = [
     "Thermal View",
     "Visual View",
@@ -108,6 +133,10 @@ class FlirViewerApp(QMainWindow):
         self.alpha_blend_weight = 0.55
         self.msx_offset_x = 0
         self.msx_offset_y = 0
+        # Factory alignment from calib.rsc; the XY pad adds a manual trim on top. The
+        # model refers to the lens-corrected thermal image, so it needs the LCF map.
+        self.fusion_factory = bool(getattr(self.calib, "lcf_loaded", False))
+        self.fusion_distance_m = float(getattr(self.calib, "fusion_fix_distance", 3.0))
         
         self.cursor_x = -1
         self.cursor_y = -1
@@ -278,7 +307,26 @@ class FlirViewerApp(QMainWindow):
         tuning_group = QGroupBox("Tuning & Blending")
         tuning_layout = QVBoxLayout()
         
-        self.lbl_msx = QLabel(f"MSX Alignment (X / Y): {self.msx_offset_x} / {self.msx_offset_y}")
+        self.chk_fusion_factory = QCheckBox("Factory Alignment (calib.rsc)")
+        self.chk_fusion_factory.setChecked(self.fusion_factory)
+        if not self.calib.lcf_loaded:
+            self.chk_fusion_factory.setEnabled(False)
+            self.chk_fusion_factory.setToolTip("Needs the lens-correction map: start with --lcf path/to/map.fff")
+        self.chk_fusion_factory.toggled.connect(self._on_fusion_factory_toggled)
+        tuning_layout.addWidget(self.chk_fusion_factory)
+
+        self.lbl_fusion_distance = QLabel(f"Fusion Distance: {format_distance(self.fusion_distance_m)}")
+        tuning_layout.addWidget(self.lbl_fusion_distance)
+        self.slider_fusion_distance = QSlider(Qt.Orientation.Horizontal)
+        self.slider_fusion_distance.setRange(FUSION_SLIDER_MIN, FUSION_SLIDER_MAX)
+        # Near on the left, far on the right.
+        self.slider_fusion_distance.setInvertedAppearance(True)
+        self.slider_fusion_distance.setValue(fusion_slider_from_distance(self.fusion_distance_m))
+        self.slider_fusion_distance.setEnabled(self.fusion_factory)
+        self.slider_fusion_distance.valueChanged.connect(self._on_fusion_distance_changed)
+        tuning_layout.addWidget(self.slider_fusion_distance)
+
+        self.lbl_msx = QLabel(f"MSX Fine Trim (X / Y): {self.msx_offset_x} / {self.msx_offset_y}")
         tuning_layout.addWidget(self.lbl_msx)
         self.pad_msx = XYPadWidget(min_val=-100, max_val=100)
         self.pad_msx.positionChanged.connect(self._on_msx_pad_changed)
@@ -331,7 +379,15 @@ class FlirViewerApp(QMainWindow):
     def _on_msx_pad_changed(self, x, y):
         self.msx_offset_x = x
         self.msx_offset_y = y
-        self.lbl_msx.setText(f"MSX Alignment (X / Y): {self.msx_offset_x} / {self.msx_offset_y}")
+        self.lbl_msx.setText(f"MSX Fine Trim (X / Y): {self.msx_offset_x} / {self.msx_offset_y}")
+
+    def _on_fusion_factory_toggled(self, checked):
+        self.fusion_factory = bool(checked)
+        self.slider_fusion_distance.setEnabled(self.fusion_factory)
+
+    def _on_fusion_distance_changed(self, val):
+        self.fusion_distance_m = fusion_distance_from_slider(val)
+        self.lbl_fusion_distance.setText(f"Fusion Distance: {format_distance(self.fusion_distance_m)}")
         
     def _on_alpha_changed(self, val):
         self.alpha_blend_weight = val / 100.0
@@ -423,6 +479,7 @@ class FlirViewerApp(QMainWindow):
             self.view_mode_idx, self.colormap_idx, self.temp_unit_celsius,
             self.show_crosshairs, self.alpha_blend_weight,
             self.msx_offset_x, self.msx_offset_y,
+            self.fusion_factory, self.fusion_distance_m,
             self.cursor_x, self.cursor_y, size.width(), size.height(),
             self.calib.emissivity, self.calib.reflected_temp_k,
         )
@@ -477,6 +534,29 @@ class FlirViewerApp(QMainWindow):
         thm_px_y = int(np.clip(cursor_y / (640.0 / 80.0), 0, 79))
         return thm_px_x, thm_px_y
 
+    def _visual_alignment_matrix(self, visual_shape: Tuple[int, ...]) -> Optional[np.ndarray]:
+        """
+        Affine matrix placing the (portrait, 640x480) visual image on the thermal
+        canvas: FLIR's factory alignment at the chosen distance when enabled (it
+        needs the LCF map), plus the XY pad trim in canvas pixels. None when it
+        would be the identity.
+        """
+        if self.fusion_factory and self.calib.lcf_loaded:
+            # The thermal frame is lens-corrected while the LCF is active; otherwise
+            # the visual image goes onto the raw grid via the map's affine fit.
+            raw_from_corrected = None if self.calib.lcf_active else self.calib.lcf_affine
+            m = self.calib.get_fusion_affine_matrix(
+                visual_shape, (640, 480), self.fusion_distance_m,
+                thermal_shape=(80, 60), raw_from_corrected=raw_from_corrected,
+            ).copy()
+        elif self.msx_offset_x or self.msx_offset_y:
+            m = np.float32([[1, 0, 0], [0, 1, 0]])
+        else:
+            return None
+        m[0, 2] += self.msx_offset_x
+        m[1, 2] += self.msx_offset_y
+        return m
+
     def _render_cv2(self, frame: RosebudFrame) -> np.ndarray:
         temp_c = cv2.rotate(frame.thermal_celsius, cv2.ROTATE_90_CLOCKWISE)
         raw_thm = cv2.rotate(frame.thermal_raw, cv2.ROTATE_90_CLOCKWISE)
@@ -502,9 +582,10 @@ class FlirViewerApp(QMainWindow):
             if visual_img.shape[:2] != (640, 480):
                 visual_img = cv2.resize(visual_img, (480, 640))
                 
-        if self.msx_offset_x != 0 or self.msx_offset_y != 0:
-            M = np.float32([[1, 0, self.msx_offset_x], [0, 1, self.msx_offset_y]])
-            visual_img = cv2.warpAffine(visual_img, M, (480, 640))
+        if frame.visual_image is not None:
+            M = self._visual_alignment_matrix(visual_img.shape)
+            if M is not None:
+                visual_img = cv2.warpAffine(visual_img, M, (480, 640))
             
         mode = self.view_mode_idx
         if mode == 0:

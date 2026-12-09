@@ -97,3 +97,19 @@ def test_calib_apply_lcf_is_optional():
     assert np.allclose(c.apply_lcf(img), 25.0)
     c.lcf_enabled = False
     assert c.apply_lcf(img) is img
+
+
+def test_affine_approximation_of_a_zoom():
+    lcf = LensCorrectionMap(*_zoom_grid(0.75))
+    g = lcf.affine_approximation()
+    assert g.shape == (2, 3)
+    assert np.allclose(g, [[0.75, 0, 29.5 * 0.25], [0, 0.75, 39.5 * 0.25]], atol=1e-3)
+
+
+def test_calib_lcf_affine_follows_the_loaded_map():
+    c = FlirCalibration()
+    assert not c.lcf_loaded and c.lcf_affine is None
+    c._lcf = LensCorrectionMap(*_zoom_grid(0.75))
+    assert c.lcf_loaded
+    assert c.lcf_affine[0, 0] == pytest.approx(0.75, abs=1e-3)
+    assert c.lcf_affine is c.lcf_affine  # cached
