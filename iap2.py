@@ -6,6 +6,7 @@ Shared by WinUSB and libusb transport backends.
 import json
 import logging
 import queue
+import re
 import struct
 import threading
 import time
@@ -80,7 +81,8 @@ def strip_ea_prefix(payload: bytes) -> bytes:
 OPEN_FILE_ERROR_MESSAGES = {
     -13: "permission denied or invalid filename characters",
     -2: "file not found",
-    -3: "file already open",
+    -3: "file already open on the sled, probably left over from an interrupted transfer; "
+        "power-cycle the sled if this persists",
     -1: "invalid mode or filesystem error",
 }
 
@@ -91,6 +93,14 @@ FILE_CLOSED_STATUS_MESSAGES = {
     -5: "CRC-32 mismatch (EIO)",
     -28: "no space left on device",
 }
+
+
+_SLED_FILENAME_RE = re.compile(r"[A-Za-z0-9_.()-]+")
+
+
+def is_valid_sled_filename(name: str) -> bool:
+    """True if the sled accepts *name*: letters, digits and _ . ( ) - only, no path parts."""
+    return bool(_SLED_FILENAME_RE.fullmatch(name)) and bool(name.strip("."))
 
 
 def fileio_crc32(data: bytes) -> int:
@@ -482,6 +492,8 @@ class FileIOPacketParser:
 
     def __init__(self) -> None:
         self.buffer = bytearray()
+        # Packets dropped for a bad header or payload CRC since creation.
+        self.crc_errors = 0
 
     def reset(self) -> None:
         self.buffer.clear()
@@ -507,6 +519,7 @@ class FileIOPacketParser:
             hdr = parse_fileio_header(self.buffer[:FILEIO_HEADER_SIZE])
             if hdr is None:
                 # Bad header CRC or invalid length — slide one byte and resync.
+                self.crc_errors += 1
                 del self.buffer[0:1]
                 continue
 
@@ -520,6 +533,7 @@ class FileIOPacketParser:
             if fileio_crc32(payload) != hdr.payload_crc:
                 # Drop this framing attempt; continue scanning after the magic byte.
                 # Payload already consumed with a bad CRC — skip emitting it.
+                self.crc_errors += 1
                 continue
 
             packets.append(
@@ -575,6 +589,9 @@ class IAP2LinkManager(threading.Thread):
         self.battery_charging_current = 0.0
         self.battery_charging_state = "Unknown"
         self.sled_info: Optional[dict] = None
+        # True once we know this connection joined a session the sled already had running
+        # (it sent data without a SYN); None until the first packet.
+        self.joined_session: Optional[bool] = None
 
     def send_control_payload(self, payload: bytes) -> None:
         """Queue one command-session EA payload."""
@@ -597,7 +614,13 @@ class IAP2LinkManager(threading.Thread):
         self.send_control_payload(send_close_file(stream_id))
 
     def wait_for_sled_information(self, timeout_s: float = 10.0) -> Optional[dict]:
-        """Block until sledInformation arrives (FileIO control channel ready)."""
+        """
+        Block until sledInformation arrives (the sled is then ready for openFile).
+
+        The sled sends it once, when its control link comes up: command session started
+        and interface 1 active. It only gets through while the bulk endpoints are being
+        read, so do not wait for it before the streaming threads run.
+        """
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
             if self.sled_info is not None:
@@ -626,6 +649,60 @@ class IAP2LinkManager(threading.Thread):
             if msg.get("type") == msg_type:
                 return msg
         return None
+
+    def _join_running_session(self, first: tuple) -> None:
+        """
+        Continue the sled's packet numbering after an app restart.
+
+        Without a USB disconnect the sled keeps the old iAP2 session and sends no SYN. It
+        silently drops every packet whose number is not the next one it expects, including
+        the ACK inside it, so starting again at 1 would leave it deaf. Its packets carry the
+        last number it received. Resent ones may carry an older value, so collect what is
+        queued and go by the newest packet.
+        """
+        packets = [first]
+        deadline = time.monotonic() + 0.5
+        while time.monotonic() < deadline:
+            if pop_link_detect(self._rx_buf):
+                continue
+            parsed = pop_iap2_packet(self._rx_buf)
+            if parsed is not None:
+                packets.append(parsed)
+                if parsed[0] == 0x80:
+                    break  # the sled started over after all; run() handles the SYN
+                continue
+            try:
+                chunk = self.read_fn(EP_IAP2_IN, 512)
+            except Exception:
+                chunk = b""
+            if not chunk:
+                break
+            self._rx_buf.extend(chunk)
+        newest = first
+        for pkt in packets:
+            if pkt[0] & 0x40 and 0 < ((pkt[1] - newest[1]) & 0xFF) < 0x80:
+                newest = pkt
+        self.host_seq = (newest[2] + 1) & 0xFF
+        self._log(
+            logging.DEBUG,
+            f"[iAP2] Joining a running session: next seq={self.host_seq} "
+            f"({len(packets)} packets were queued)"
+        )
+        for pkt in packets[1:]:
+            self._pending_packets.put(pkt)
+
+    def _restart_command_session(self) -> None:
+        """Stop a command session left over from a previous host, then start our own."""
+        for label, msg, pause in (
+            ("0xEA01 Stop command session", build_stop_ea_session_message(EA_COMMAND_SESSION_ID), 0.3),
+            ("0xEA00 Protocol 0", build_start_command_session_message(), 0.2),
+        ):
+            self.write_fn(make_iap2_packet(
+                ctrl=0x40, seq=self.host_seq, ack=self.camera_seq, session=1, payload=msg
+            ))
+            self._log(logging.DEBUG, f"[iAP2 SENT] {label} (seq={self.host_seq}, forced)")
+            self.host_seq = (self.host_seq + 1) & 0xFF
+            time.sleep(pause)
 
     def run(self) -> None:
         ident_msg = build_identification_message()
@@ -778,6 +855,18 @@ class IAP2LinkManager(threading.Thread):
                 continue
 
             ctrl, seq, ack, session, payload = parsed
+            if ctrl == 0x80:
+                if self.joined_session:
+                    ident_sent = command_sent = False  # new session: introduce ourselves again
+                self.joined_session = False
+            elif ctrl & 0x40:
+                if self.joined_session is None:
+                    self.joined_session = True
+                    self._join_running_session(parsed)
+                elif self.joined_session and ((ack - self.host_seq) & 0xFF) < 0x80:
+                    # The sled acknowledges a number we have not used yet: still behind.
+                    self.host_seq = (ack + 1) & 0xFF
+                    self._log(logging.DEBUG, f"[iAP2] Catching up: next seq={self.host_seq}")
             self.camera_seq = seq
             msg_id = 0
             if len(payload) >= 6 and payload[0] == 0x40 and payload[1] == 0x40:
@@ -822,7 +911,7 @@ class IAP2LinkManager(threading.Thread):
                 self.write_fn(ident_pkt)
                 ident_sent = True
                 self._log(logging.DEBUG, f"[iAP2 SENT] 0x1D02 Identification (seq={self.host_seq})")
-                self.host_seq = 2
+                self.host_seq = (self.host_seq + 1) & 0xFF
                 continue
 
             if msg_id == 0xAE00:
@@ -840,6 +929,11 @@ class IAP2LinkManager(threading.Thread):
                     ctrl=0x40, seq=self.host_seq, ack=self.camera_seq, session=session
                 )
                 self.write_fn(data_ack)
+                if self.joined_session:
+                    self._restart_command_session()
+                    command_sent = True
+                    self.link_ready.set()
+                    continue
                 cmd_pkt = make_iap2_packet(
                     ctrl=0x40, seq=self.host_seq, ack=self.camera_seq,
                     session=1, payload=start_cmd_msg,
@@ -867,36 +961,8 @@ class IAP2LinkManager(threading.Thread):
                             logging.DEBUG,
                             "[iAP2] EA data before EA00 — stopping stale session then EA00"
                         )
-                        stop_pkt = make_iap2_packet(
-                            ctrl=0x40,
-                            seq=self.host_seq,
-                            ack=self.camera_seq,
-                            session=1,
-                            payload=stop_cmd_msg,
-                        )
-                        self.write_fn(stop_pkt)
-                        self._log(
-                            logging.DEBUG,
-                            f"[iAP2 SENT] 0xEA01 Stop command session "
-                            f"(seq={self.host_seq}, forced)"
-                        )
-                        self.host_seq = (self.host_seq + 1) & 0xFF
-                        time.sleep(0.3)
-                        cmd_pkt = make_iap2_packet(
-                            ctrl=0x40,
-                            seq=self.host_seq,
-                            ack=self.camera_seq,
-                            session=1,
-                            payload=start_cmd_msg,
-                        )
-                        self.write_fn(cmd_pkt)
+                        self._restart_command_session()
                         command_sent = True
-                        self._log(
-                            logging.DEBUG,
-                            f"[iAP2 SENT] 0xEA00 Protocol 0 (seq={self.host_seq}, forced)"
-                        )
-                        self.host_seq = (self.host_seq + 1) & 0xFF
-                        time.sleep(0.2)
                         self.link_ready.set()
 
                 data_obj = extract_control_json(payload)

@@ -317,7 +317,29 @@ Once the command session is up, the device sends UTF-8 JSON objects of the form 
 | `batteryVoltageUpdate` | `voltage` (V), `percentage` |
 | `batteryChargingCurrentUpdate` | `chargingCurrent` (mA) |
 | `batteryChargingStateUpdate` | `chargingState` (`stateNoCharging`, `stateManagedBatteryCharging`, …) |
+| `openFileStatus` | `path`, `mode`, `streamIdentifier` (positive: stream ID; negative: error, see §6.7) |
+| `fileClosed` | `streamIdentifier`, `status` |
 | `sledInformation` | `serialNumberBoard`, `partNumberBoard`, `versionBoard`, `serialNumberLepton`, `versionLepton`, `leptonQR`, `versionRosebudFactoryESW`, `versionRosebudOperationalESW`, `versionRosebudUpdaterESW`, `versionRosebudAPI`, `gitRevision`, `operatingMode` |
+
+**When `sledInformation` is sent:** once, when the device's control link goes from down to up. That needs both the command session (`0xEA00`, protocol 0) and interface 1 in alt setting 1. Only `0xEA01` for the command session or a USB disconnect takes the link down again; `SET_INTERFACE(1,0)` does not. In live tests it never arrived before the host started reading the bulk endpoints, so a host must not wait for it first.
+
+**Reconnecting without unplugging:** if only the host program restarts, the device keeps its iAP2 session and sends no SYN. It silently drops packets whose sequence number is not the one it expects next, together with the acknowledgement they carry, and keeps resending its own messages every 2 s. Video still works, because it only needs `SET_INTERFACE`, but file requests are ignored. The host has to continue the numbering: next sequence number = `ack` field of the device's newest packet + 1. RoseDud then sends `0xEA01` and `0xEA00` to restart the command session.
+
+### 6.7 Reading Files (FileIO)
+Control messages on the command session open and close files; the contents arrive on EP `0x83`.
+
+1. Host: `openFile {"path": "CameraFiles.zip", "mode": "r"}`. Device: `openFileStatus`.
+2. Host: `readFile {"streamIdentifier": N}`. Device: one packet on EP `0x83`: a 24-byte little-endian header (magic `0x5510`, protocol version, payload length ≤ 131072, stream ID, payload CRC-32, header CRC-32), then the payload.
+3. Repeat step 2 until a packet with payload length 0 arrives. The device then closes the file itself. To stop early, send `closeFile`.
+
+| `streamIdentifier` | Meaning |
+| :--- | :--- |
+| `-13` | Name not allowed (only letters, digits and `_ . ( ) -`) or no permission |
+| `-2` | File not found |
+| `-3` | File already open, e.g. after an interrupted transfer |
+| `-1` | Invalid mode or other error |
+
+Names refer to the calibration partition, which is mounted read-only in normal operation. There is no directory listing and no way to ask for a file's size. `calib.rsc`, which is inside `CameraFiles.zip`, can be checked on its own: its last line, `# CRC32 xxxxxxxx`, is the CRC-32 of everything before that line.
 
 ---
 
@@ -412,7 +434,7 @@ The curve only applies after the Lepton's first FFC since power-up (until then R
 > **Accuracy caveat:** this has been checked against two references only: a wall near room temperature (within about 0.1 °C) and an ice bath (about 1.5 °C high with $\varepsilon = 1$, about 0.5 °C with $\varepsilon = 0.96$; that figure depends on the assumed emissivity and reflected temperature). It has not been checked against a blackbody or above room temperature, and drift between shutter cycles has not been measured. Treat readings as approximate (a degree or two).
 
 ### 8.3 `calib.rsc` Constants
-`calib.rsc` (from the JFFS2 calibration partition, a plain-text FLIR resource file) also contains Planck constants for this lens and temperature range (`ds120C_weRB_apNOA_fiNOF_leExFOL2`, −40 °C to 120 °C):
+`calib.rsc` (a plain-text FLIR resource file inside `CameraFiles.zip` on the JFFS2 calibration partition) also contains Planck constants for this lens and temperature range (`ds120C_weRB_apNOA_fiNOF_leExFOL2`, −40 °C to 120 °C):
 
 ```
 .calib.extRBFCalc.curData.cProt.ds120C_weRB_apNOA_fiNOF_leExFOL2.const text "R 16728, B 1431.1, F 1.00 (J0 3027, J1 77.408089)"
@@ -447,7 +469,7 @@ How FLIR's own software applies it:
 
 On the Gen 1 the map is mostly a zoom of about 1.34 × 1.39 (it keeps roughly x 8–52 and y 12–69 of the 60 × 80 frame) plus a rotation of about 0.45°, with at most about 1 pixel of non-linear distortion. Applying it therefore discards about a quarter of the field of view, although the raw image is usable to its edges. FLIR's current software does not support the Gen 1, so whether the portrait frame is the sensor frame rotated clockwise (as the app shows it) or counter-clockwise is not confirmed; RoseDud uses clockwise.
 
-`flir_lcf.py` implements this. It is off by default; `--lcf path/to/map.fff` turns it on. It remaps the temperature image only; the raw counts stay as the sensor delivered them.
+`flir_lcf.py` implements this. It is off by default; *Camera Files → Use as Calibration* or `--lcf path/to/map.fff` turns it on. It remaps the temperature image only; the raw counts stay as the sensor delivered them.
 
 ### 8.6 MSX-Style Edge Fusion & Parallax
 The thermal and visual lenses sit a few millimeters apart, so the two images need aligning.
@@ -476,7 +498,7 @@ Two consequences:
 * The magnification relates the visual image to the **lens-corrected** thermal frame. The lens correction itself zooms the raw frame by about 1.35–1.37 and turns it by about 0.4°, so on the raw frame the visual image needs almost no magnification or rotation.
 * With this unit's values, `C0Y` is 0, so the vertical pan does not depend on distance, and the horizontal pan changes by about 5 visual pixels between 0.5 m and 10 m.
 
-**In the app.** Factory alignment needs the lens-correction map (`--lcf`); without it the checkbox is disabled and only the manual trim applies, as before. While lens correction is active, the model is used as is. When the map is loaded but correction is switched off, the visual image is placed on the raw thermal grid through a least-squares affine fit of the map (`LensCorrectionMap.affine_approximation`), which is within about 0.4 thermal pixels RMS of the full map on the Gen 1. The **Fusion Distance** slider sets *d* (0.1 m to 10 m); **Factory Alignment** turns the model off, leaving only the manual trim.
+**In the app.** Factory alignment needs the lens-correction map (from *Camera Files → Use as Calibration*, or `--lcf`); without it the checkbox is disabled and only the manual trim applies, as before. While lens correction is active, the model is used as is. When the map is loaded but correction is switched off, the visual image is placed on the raw thermal grid through a least-squares affine fit of the map (`LensCorrectionMap.affine_approximation`), which is within about 0.4 thermal pixels RMS of the full map on the Gen 1. The **Fusion Distance** slider sets *d* (0.1 m to 10 m); **Factory Alignment** turns the model off, leaving only the manual trim.
 
 These are the values from one unit; other units may differ.
 

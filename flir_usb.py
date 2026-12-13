@@ -9,7 +9,8 @@ import queue
 import sys
 import threading
 import time
-from typing import List, Optional, Protocol
+from dataclasses import dataclass
+from typing import Callable, List, Optional, Protocol
 
 import cv2
 import numpy as np
@@ -21,10 +22,15 @@ from iap2 import (
     FILEIO_MAX_PAYLOAD,
     FileIOPacket,
     FileIOPacketParser,
+    is_valid_sled_filename,
+    open_file_error_message,
     parse_open_file_status,
 )
 
 logger = logging.getLogger("rosedud.usb")
+
+# Far above anything on the sled's ~164 KB calibration partition.
+FILE_SIZE_LIMIT = 16 * 1024 * 1024
 
 
 class UsbTransport(Protocol):
@@ -35,7 +41,30 @@ class UsbTransport(Protocol):
 
 
 class FileIOFetchError(RuntimeError):
-    """Raised when open/read/close FileIO sequence fails or times out."""
+    """
+    Raised when open/read/close FileIO sequence fails or times out. *code* is the sled's
+    negative openFileStatus value, if it sent one.
+    """
+
+    def __init__(self, message: str, code: Optional[int] = None, retryable: bool = False):
+        super().__init__(message)
+        self.code = code
+        self.retryable = retryable
+
+
+class FileIOFetchCancelled(FileIOFetchError):
+    """Raised when the caller cancels a transfer."""
+
+
+@dataclass(frozen=True)
+class FileProbeResult:
+    name: str
+    code: int  # positive: opened; negative: the sled's error code
+    message: str
+
+    @property
+    def ok(self) -> bool:
+        return self.code > 0
 
 
 def _create_transport(log_fn=None, full_startup: bool = True, debug: bool = False) -> Optional[UsbTransport]:
@@ -103,6 +132,8 @@ class FlirUsbStreamer:
 
     def connect(self, timeout_sec: float = 15.0) -> bool:
         if self.mock_mode:
+            from mock_sled import MockSledTransport
+            self.transport = MockSledTransport()
             self.device_connected = True
             return True
 
@@ -121,7 +152,8 @@ class FlirUsbStreamer:
         if not self.transport.connect(timeout_sec=timeout_sec):
             self.error_message = (
                 "Failed to connect to FLIR One. Ensure the camera is powered on, "
-                "WinUSB is installed on all 3 interfaces, and no other app holds the device."
+                "WinUSB is installed on all 3 interfaces, and no other app holds the device. "
+                "If it is connected but does not answer, switch it off and on again."
             )
             self.transport.close()
             self.transport = None
@@ -144,6 +176,11 @@ class FlirUsbStreamer:
         if self.mock_mode or self.transport is None:
             self.worker_thread = threading.Thread(target=self._mock_stream_loop, args=(run_id,), daemon=True)
             self.worker_thread.start()
+            if self.transport is not None:  # synthetic files
+                self.fileio_thread = threading.Thread(
+                    target=self._fileio_drain_loop, args=(run_id,), daemon=True
+                )
+                self.fileio_thread.start()
             return
 
         # Drain FileIO (EP 0x83) or the camera stalls on its IN write and frames stop.
@@ -180,20 +217,26 @@ class FlirUsbStreamer:
         self.device_connected = False
 
     def _fileio_drain_loop(self, run_id: int) -> None:
+        announced = self.mock_mode
         while self._active(run_id):
+            if not announced and self.sled_info:
+                announced = True
+                logger.info(f"[USB] Device information received (mode={self.sled_info.get('operatingMode')})")
             transport = self.transport
+            active = False
             if self.device_connected and transport:
                 try:
                     with self._fileio_lock:
                         active = self._fileio_active_stream is not None
                     # Larger reads while a fetch is in flight so 128 KiB chunks reassemble promptly.
                     size = (FILEIO_HEADER_SIZE + FILEIO_MAX_PAYLOAD) if active else 4096
-                    data = transport.read_fileio(size=size, timeout_ms=10)
+                    # A read that times out loses what it got so far, so give those longer too.
+                    data = transport.read_fileio(size=size, timeout_ms=100 if active else 10)
                     if data:
                         self._handle_fileio_bytes(data)
                 except Exception:
                     pass
-            time.sleep(0.1)
+            time.sleep(0.02 if active else 0.1)
 
     def _handle_fileio_bytes(self, data: bytes) -> None:
         with self._fileio_lock:
@@ -256,9 +299,10 @@ class FlirUsbStreamer:
             logger.debug(f"[USB] Reclaiming late openFileStatus stream={sid}")
             try:
                 link.send_close_file(sid)
-                link.wait_for_control("fileClosed", timeout_s=1.0)
+                link.wait_for_control("fileClosed", timeout_s=0.3)
             except Exception:
                 pass
+            return
 
     def _wait_fileio_chunk(self, timeout_s: float) -> Optional[FileIOPacket]:
         deadline = time.monotonic() + timeout_s
@@ -278,100 +322,159 @@ class FlirUsbStreamer:
             return None
         return getattr(transport, "link_mgr", None)
 
-    def fetch_file(self, name: str, timeout_s: float = 30.0) -> bytes:
-        """
-        Read-only FileIO fetch: openFile -> readFile loop until zero-length chunk -> bytes.
-        Cleans up with closeFile on error/timeout. Refuses concurrent fetches.
-        """
-        if not self.device_connected or self.transport is None:
+    def _begin_file_request(self):
+        """Claim the FileIO channel. Returns (transport, link); pair with _end_file_request."""
+        transport = self.transport
+        if not self.device_connected or transport is None:
             raise FileIOFetchError("device not connected")
         link = self._link_mgr()
         if link is None:
             raise FileIOFetchError("iAP2 link manager not available")
         if not link.link_ready.is_set():
             raise FileIOFetchError("iAP2 link not ready")
-
         if not self._fetch_lock.acquire(blocking=False):
             raise FileIOFetchError("another FileIO fetch is already in progress")
-
-        stream_id: Optional[int] = None
-        deadline = time.monotonic() + timeout_s
-        parts: List[bytes] = []
         self._fileio_fetch_active.set()
         # Refresh frame watchdog grace so a slow open does not look like a stall.
         self._last_frame_time = time.time()
+        return transport, link
 
-        def remaining() -> float:
-            return max(0.0, deadline - time.monotonic())
+    def _end_file_request(self) -> None:
+        self._disarm_fileio_fetch()
+        self._fileio_fetch_active.clear()
+        self._fetch_lock.release()
 
+    def _check(self, name: str, transport, cancel: Optional[threading.Event]) -> None:
+        """Raise if the caller cancelled or the device went away during a request."""
+        if cancel is not None and cancel.is_set():
+            raise FileIOFetchCancelled(f"{name}: cancelled")
+        if self.transport is not transport:
+            raise FileIOFetchError(f"{name}: device disconnected")
+
+    def _open_remote(self, link, name: str, deadline: float, cancel, transport) -> int:
+        """openFile for reading; returns the stream id. Raises with the sled's error code."""
+        info_deadline = min(deadline, time.monotonic() + 5.0)
+        while link.sled_info is None and time.monotonic() < info_deadline:
+            self._check(name, transport, cancel)
+            link.wait_for_sled_information(0.1)
+        if link.sled_info is None:
+            logger.debug("[USB] No sledInformation yet; trying openFile anyway")
+        self._check(name, transport, cancel)
+        link.drain_control_messages()
+        link.send_open_file(name, mode="r")
+        open_deadline = min(deadline, time.monotonic() + 5.0)
+        msg = None
         try:
-            # Prefer waiting for sledInformation (signals FileIO is ready). If a prior
-            # session left the channel up, openFile can still succeed without it.
-            if link.sled_info is None:
-                logger.debug("[USB] Waiting for sledInformation...")
-                info = link.wait_for_sled_information(
-                    timeout_s=min(8.0, max(1.0, remaining()))
-                )
-                if info is None:
-                    logger.warning(
-                        "[USB] No sledInformation yet — trying openFile anyway "
-                        "(FileIO may still be ready from a prior session)"
-                    )
-                else:
-                    logger.debug(f"[USB] sledInformation OK (mode={info.get('operatingMode')})")
-                    time.sleep(0.3)
-
-            # Short per-attempt open wait: missing files used to burn the full timeout,
-            # and a coalesced openFileStatus drop looks identical to a hang.
-            open_msg = None
-            open_attempts = 2
-            open_wait_s = 5.0
-            for attempt in range(open_attempts):
-                if remaining() <= 0:
-                    break
-                link.drain_control_messages()
-                link.send_open_file(name, mode="r")
-                open_msg = link.wait_for_control(
-                    "openFileStatus", timeout_s=min(open_wait_s, remaining())
-                )
-                if open_msg is not None:
-                    break
-                if attempt + 1 < open_attempts:
-                    logger.warning(f"[USB] openFileStatus timeout for {name!r}; retrying open...")
-
-            if open_msg is None:
-                self._reclaim_late_opens(link, min(1.5, remaining()))
-                raise FileIOFetchError(f"timed out waiting for openFileStatus ({name})")
-            opened = parse_open_file_status(open_msg)
-            if not opened["ok"]:
-                raise FileIOFetchError(f"{name}: {opened['error']}")
-            stream_id = opened["stream_identifier"]
-
-            self._arm_fileio_fetch(stream_id)
-            while True:
-                if remaining() <= 0:
-                    raise FileIOFetchError(f"timed out reading {name}")
-                link.send_read_file(stream_id)
-                pkt = self._wait_fileio_chunk(timeout_s=min(5.0, remaining()))
-                if pkt is None:
-                    raise FileIOFetchError(f"timed out waiting for FileIO chunk ({name})")
-                if pkt.payload_length == 0:
-                    break
-                parts.append(pkt.payload)
-
-            return b"".join(parts)
-        except Exception:
-            if stream_id is not None:
-                try:
-                    link.send_close_file(stream_id)
-                    link.wait_for_control("fileClosed", timeout_s=min(2.0, max(0.5, remaining())))
-                except Exception:
-                    pass
+            while msg is None and time.monotonic() < open_deadline:
+                self._check(name, transport, cancel)
+                msg = link.wait_for_control("openFileStatus", timeout_s=0.2)
+        except FileIOFetchError:
+            self._reclaim_late_opens(link, 1.5)
             raise
+        if msg is None:
+            self._reclaim_late_opens(link, min(1.5, max(0.0, deadline - time.monotonic())))
+            raise FileIOFetchError(
+                f"timed out waiting for openFileStatus ({name})", retryable=True
+            )
+        opened = parse_open_file_status(msg)
+        if not opened["ok"]:
+            code = opened["stream_identifier"]
+            raise FileIOFetchError(f"{name}: {opened['error']} (code {code})", code=code)
+        return opened["stream_identifier"]
+
+    def _close_remote(self, link, stream_id: int) -> None:
+        """Best-effort closeFile, then time for stray chunks of that stream to be discarded."""
+        self._disarm_fileio_fetch()
+        try:
+            link.send_close_file(stream_id)
+            # The sled does not normally answer a closeFile for reading; don't wait long.
+            link.wait_for_control("fileClosed", timeout_s=0.3)
+        except Exception as e:
+            logger.debug(f"[USB] closeFile({stream_id}) failed: {e}")
+        # The sled reuses stream ids, so a late chunk could end up in the next transfer.
+        time.sleep(0.3)
+
+    def fetch_file(
+        self,
+        name: str,
+        timeout_s: float = 30.0,
+        attempts: int = 3,
+        progress: Optional[Callable[[int], None]] = None,
+        cancel: Optional[threading.Event] = None,
+        max_bytes: int = FILE_SIZE_LIMIT,
+    ) -> bytes:
+        """
+        Read one file from the sled (read-only): openFile, then readFile until a zero-length
+        chunk. Timeouts and CRC errors start over, up to *attempts* times within *timeout_s*
+        overall; an error code from the sled (missing file, bad name, ...) is final.
+        *progress* gets the bytes read so far (the sled does not report file sizes).
+        Set *cancel* to stop early. The file is closed on the sled whenever a read fails.
+        """
+        if not is_valid_sled_filename(name):
+            raise FileIOFetchError(
+                f"{name!r} is not a valid sled file name: use letters, digits and _ . ( ) - only"
+            )
+        transport, link = self._begin_file_request()
+        deadline = time.monotonic() + timeout_s
+        try:
+            for attempt in range(1, attempts + 1):
+                stream_id = None
+                try:
+                    stream_id = self._open_remote(link, name, deadline, cancel, transport)
+                    self._arm_fileio_fetch(stream_id)
+                    data = bytearray()
+                    while True:
+                        crc_errors = self._fileio_parser.crc_errors
+                        chunk_deadline = min(deadline, time.monotonic() + 5.0)
+                        link.send_read_file(stream_id)
+                        pkt = None
+                        while pkt is None:
+                            self._check(name, transport, cancel)
+                            if self._fileio_parser.crc_errors != crc_errors:
+                                raise FileIOFetchError(f"CRC error while reading {name}", retryable=True)
+                            if time.monotonic() >= chunk_deadline:
+                                raise FileIOFetchError(
+                                    f"timed out waiting for FileIO chunk ({name})", retryable=True
+                                )
+                            pkt = self._wait_fileio_chunk(timeout_s=0.1)
+                        if pkt.payload_length == 0:
+                            return bytes(data)  # the sled closes the file itself
+                        data += pkt.payload
+                        if len(data) > max_bytes:
+                            raise FileIOFetchError(f"{name} is larger than the {max_bytes}-byte limit")
+                        if progress is not None:
+                            progress(len(data))
+                except BaseException as e:
+                    if stream_id is not None and self.transport is transport:
+                        self._close_remote(link, stream_id)
+                    retry = (
+                        isinstance(e, FileIOFetchError) and e.retryable
+                        and attempt < attempts and time.monotonic() < deadline
+                    )
+                    if not retry:
+                        raise
+                    logger.warning(f"[USB] {e}; retrying ({attempt}/{attempts - 1})")
         finally:
-            self._disarm_fileio_fetch()
-            self._fileio_fetch_active.clear()
-            self._fetch_lock.release()
+            self._end_file_request()
+
+    def probe(
+        self, name: str, timeout_s: float = 10.0, cancel: Optional[threading.Event] = None
+    ) -> FileProbeResult:
+        """Check whether the sled can open *name*, without reading it."""
+        if not is_valid_sled_filename(name):
+            return FileProbeResult(name, -13, open_file_error_message(-13))
+        transport, link = self._begin_file_request()
+        deadline = time.monotonic() + timeout_s
+        try:
+            stream_id = self._open_remote(link, name, deadline, cancel, transport)
+            self._close_remote(link, stream_id)
+            return FileProbeResult(name, stream_id, "available")
+        except FileIOFetchError as e:
+            if e.code is None:
+                raise
+            return FileProbeResult(name, e.code, open_file_error_message(e.code))
+        finally:
+            self._end_file_request()
 
     def _watchdog_loop(self, run_id: int) -> None:
         # Runs alongside the USB streaming threads.
