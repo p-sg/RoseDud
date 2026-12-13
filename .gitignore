@@ -8,6 +8,9 @@ venv/
 # Captured output
 snapshots/
 
+# Files downloaded from the camera (unit-specific, may hold serial numbers)
+camera_files/
+
 # Superseded scripts
 flir_app_old.py
 

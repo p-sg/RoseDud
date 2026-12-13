@@ -112,8 +112,8 @@ class LibUsbTransport:
             self._log(logging.WARNING, "[libusb] iAP2 link handshake timed out")
             return False
 
-        # Cycle alt 0->1 so a re-connect still gets sledInformation when the prior
-        # host left FileIO already active (SET_INTERFACE(1,1) alone is then a no-op).
+        # Start both bulk interfaces from idle, in case the previous host left them
+        # active (SET_INTERFACE(n,1) is then a no-op).
         for index, alt in ((2, 0), (1, 0), (1, 1), (2, 1)):
             try:
                 self.dev.set_interface_altsetting(interface=index, alternate_setting=alt)
@@ -122,29 +122,8 @@ class LibUsbTransport:
                 self._log(logging.WARNING, f"[libusb] SET_INTERFACE({index},{alt}): {e}")
             time.sleep(0.15)
 
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline:
-            if self.link_mgr.sled_info is not None:
-                break
-            time.sleep(0.05)
-        if self.link_mgr.sled_info is None:
-            self._log(logging.WARNING, "[libusb] No sledInformation; re-cycling FileIO interface")
-            for alt in (0, 1):
-                try:
-                    self.dev.set_interface_altsetting(interface=1, alternate_setting=alt)
-                    self._log(logging.DEBUG, f"[libusb] SET_INTERFACE(1,{alt}) OK")
-                except Exception as e:
-                    self._log(logging.WARNING, f"[libusb] SET_INTERFACE(1,{alt}): {e}")
-                time.sleep(0.3)
-            deadline = time.monotonic() + 5.0
-            while time.monotonic() < deadline and self.link_mgr.sled_info is None:
-                time.sleep(0.05)
-        if self.link_mgr.sled_info is not None:
-            mode = self.link_mgr.sled_info.get("operatingMode")
-            self._log(logging.INFO, f"[libusb] sledInformation OK (mode={mode})")
-        else:
-            self._log(logging.WARNING, "[libusb] WARNING: still no sledInformation — FileIO may fail")
-
+        # Do not wait for sledInformation here: it only arrives once the bulk endpoints
+        # are being read, which starts after connect().
         return True
 
     def read_fileio(self, size: int = 4096, timeout_ms: int = 50) -> bytes:

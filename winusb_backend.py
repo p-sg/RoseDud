@@ -39,6 +39,10 @@ FILE_ATTRIBUTE_NORMAL = 0x00000080
 FILE_FLAG_OVERLAPPED = 0x40000000
 PIPE_TRANSFER_TIMEOUT = 3
 
+# The sled's daemon exits if no link is up 5 s after it starts, so a handle that has not
+# linked by then is dead.
+HANDSHAKE_TIMEOUT_S = 6.0
+
 
 class GUID(ctypes.Structure):
     _fields_ = [
@@ -364,26 +368,8 @@ class WinUsbTransport:
     def _activate_interface(self, index: int, delay_sec: float = 0.2) -> bool:
         return self._set_interface(index, 1, delay_sec=delay_sec)
 
-    def _wait_for_sled_information(self, timeout_s: float) -> bool:
-        if self.link_mgr is None:
-            return False
-        deadline = time.monotonic() + timeout_s
-        while time.monotonic() < deadline:
-            if self.link_mgr.sled_info is not None:
-                return True
-            time.sleep(0.05)
-        return self.link_mgr.sled_info is not None
-
-    def connect(self, timeout_sec: float = 15.0) -> bool:
-        t0 = time.time()
-        while time.time() - t0 < timeout_sec:
-            if self.intf0.open():
-                self._log(logging.DEBUG, f"[WinUSB] Interface 0 open: {self.intf0.path}")
-                break
-            time.sleep(0.1)
-        else:
-            return False
-            
+    def _open_link(self) -> None:
+        """Start the iAP2 link thread on the (open) interface 0."""
         self.intf0.reset_pipe(EP_IAP2_IN)
         self.intf0.reset_pipe(EP_IAP2_OUT)
 
@@ -401,12 +387,51 @@ class WinUsbTransport:
         )
         self.link_mgr.start()
 
-        if not self.link_mgr.link_ready.wait(timeout=20.0):
-            self._log(logging.WARNING, "[WinUSB] iAP2 link handshake timed out")
-            return False
+    def _close_link(self) -> None:
+        if self.link_mgr:
+            self.link_mgr.running = False
+            # Ensure background iAP2 thread stops before freeing WinUSB handles.
+            try:
+                self.link_mgr.join(timeout=1.0)
+            except Exception:
+                pass
+            self.link_mgr = None
 
-        # Cycle bulk interfaces through alt 0 then 1 so a re-connect still gets
-        # sledInformation (SET_INTERFACE(1,1) while already active is a no-op).
+    def _wait_link_ready(self, deadline: float) -> bool:
+        """False once this handle is no use: the device is gone, or silent for too long."""
+        deadline = min(deadline, time.monotonic() + HANDSHAKE_TIMEOUT_S)
+        while time.monotonic() < deadline:
+            if self.link_mgr.link_ready.wait(timeout=0.2):
+                return True
+            if get_interface_path(GUID_INTF0) is None:
+                return False
+        return False
+
+    def connect(self, timeout_sec: float = 15.0) -> bool:
+        # Without a host the sled's USB daemon restarts every ~5.5 s, dropping off the bus
+        # each time. A handle opened just before that stays dead, so open a new one.
+        deadline = time.monotonic() + timeout_sec
+        link_deadline = None
+        while True:
+            while not self.intf0.open():
+                if time.monotonic() >= deadline:
+                    return False
+                time.sleep(0.1)
+            self._log(logging.DEBUG, f"[WinUSB] Interface 0 open: {self.intf0.path}")
+            if link_deadline is None:
+                deadline = link_deadline = time.monotonic() + 20.0
+            self._open_link()
+            if self._wait_link_ready(link_deadline):
+                break
+            self._close_link()
+            self.intf0.close()
+            if time.monotonic() >= link_deadline:
+                self._log(logging.WARNING, "[WinUSB] iAP2 link handshake timed out")
+                return False
+            self._log(logging.INFO, "[WinUSB] No answer from the camera; reopening the connection")
+
+        # Start both bulk interfaces from idle, in case the previous host left them
+        # active (SET_INTERFACE(n,1) is then a no-op).
         self._set_interface(2, 0, delay_sec=0.1)
         self._set_interface(1, 0, delay_sec=0.2)
 
@@ -434,25 +459,8 @@ class WinUsbTransport:
         self.intf2.reset_pipe(EP_FRAME_IN)
         self._log(logging.DEBUG, f"[WinUSB] Interface 2 active: {self.intf2.path}")
 
-        if not self._wait_for_sled_information(5.0):
-            self._log(
-                logging.WARNING,
-                "[WinUSB] No sledInformation after UP; re-cycling FileIO interface"
-            )
-            self._set_interface(1, 0, delay_sec=0.3)
-            self._set_interface(1, 1, delay_sec=0.5)
-            if self.intf1.is_open:
-                self.intf1.set_alt_setting(1)
-                self.intf1.reset_pipe(EP_FILEIO_IN)
-            if not self._wait_for_sled_information(5.0):
-                self._log(
-                    logging.WARNING,
-                    "[WinUSB] WARNING: still no sledInformation — FileIO may fail"
-                )
-        else:
-            mode = self.link_mgr.sled_info.get("operatingMode")
-            self._log(logging.INFO, f"[WinUSB] sledInformation OK (mode={mode})")
-
+        # Do not wait for sledInformation here: it only arrives once the bulk endpoints
+        # are being read, which starts after connect().
         return True
 
     def read_fileio(self, size: int = 4096, timeout_ms: int = 500) -> bytes:
@@ -466,17 +474,10 @@ class WinUsbTransport:
         return b""
 
     def close(self) -> None:
-        if self.link_mgr:
-            # Do not send 0xEA01 here — stopping the command session while USB stays
-            # attached leaves the sled silent (no SYN) until a power cycle. Stale
-            # EA recovery on the next connect sends EA01 then EA00 instead.
-            self.link_mgr.running = False
-            # Ensure background iAP2 thread stops before freeing WinUSB handles.
-            try:
-                self.link_mgr.join(timeout=1.0)
-            except Exception:
-                pass
-            self.link_mgr = None
+        # Do not send 0xEA01 here — stopping the command session while USB stays
+        # attached leaves the sled silent (no SYN) until a power cycle. Stale
+        # EA recovery on the next connect sends EA01 then EA00 instead.
+        self._close_link()
         # Idle bulk interfaces; command EA session remains for the next host.
         if self.intf0.is_open:
             try:

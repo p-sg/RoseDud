@@ -134,21 +134,23 @@ python flir_app.py --mock       # synthetic stream, no hardware needed
 python flir_app.py --verbose    # verbose USB / iAP2 logging (-v; --debug is the same)
 python flir_app.py --calib path/to/calib.rsc --snapshot-dir path/to/output
 python flir_app.py --radiometry shutter-offset   # force the older shutter-offset model
+python flir_app.py --fetch CameraFiles.zip   # download files from the camera, no GUI
 ```
 
 By default the console shows only connection status, notices and warnings. `--verbose` (or `-v`, or `--debug`) adds every iAP2 packet and the USB interface details.
 
-`--calib` defaults to the `calib.rsc` next to `flir_app.py`. Snapshots default to `snapshots/` next to it.
+`--calib` defaults to the file chosen with *Camera Files → Use as Calibration*, or else the `calib.rsc` next to `flir_app.py`. `--fetch` saves to `camera_files/` unless `--out DIR` is given. Snapshots default to `snapshots/` next to it.
 
-`calib.rsc` is not included in this repository: it is FLIR's factory file and is specific to each unit. You can copy your own from the device's JFFS2 calibration partition (see [docs §3](docs/DEVICE_AND_SYSTEM_ARCHITECTURE.md#3-128-mb-nand-flash-breakdown--memory-architecture) and [§8.3](docs/DEVICE_AND_SYSTEM_ARCHITECTURE.md#83-calibrsc-constants)). Temperatures do not need it: they use the RBFO values the camera reports in its telemetry. It supplies the MSX fusion values and the Planck constants for the shutter-offset fallback; without it, built-in defaults are used.
+`calib.rsc` is not included in this repository: it is FLIR's factory file and is specific to each unit. You can get your own over USB: click **Camera Files…**, then **Download All** and **Use as Calibration** (see also [§8.3](docs/DEVICE_AND_SYSTEM_ARCHITECTURE.md#83-calibrsc-constants)). Temperatures do not need it: they use the RBFO values the camera reports in its telemetry. It supplies the MSX fusion values and the Planck constants for the shutter-offset fallback; without it, built-in defaults are used.
 
 ### Features
 * **View modes:** Thermal, Visual, Dual side-by-side, MSX-style edge fusion (a Laplacian edge overlay), and Alpha blend.
 * **Palettes:** Ironbow, Inferno, Turbo, Jet, Hot, White-Hot, Black-Hot, Ocean.
 * **Spot metering:** hover readout plus automatic min, max and center markers. Readings are in °F by default; tick *Celsius Units* to switch.
 * **Shutter calibration:** when prompted, slide the shutter closed and hold it until the banner turns green, then release it. The Lepton recalibrates itself against the shutter. Until it has done so once after power-up, readings are marked *uncal* (see [docs §8.4](docs/DEVICE_AND_SYSTEM_ARCHITECTURE.md#84-shutter-based-offset-calibration-ffc)).
-* **Tuning:** visual/thermal alignment from the factory fusion values in `calib.rsc`, applied with a fusion-distance slider (needs the lens-correction map, `--lcf`; see [docs §8.6](docs/DEVICE_AND_SYSTEM_ARCHITECTURE.md#86-msx-style-edge-fusion--parallax)), an XY pad for fine trim, alpha weight, and emissivity and reflected-temperature sliders.
+* **Tuning:** visual/thermal alignment from the factory fusion values in `calib.rsc`, applied with a fusion-distance slider (needs the lens-correction map, from *Camera Files* or `--lcf`; see [docs §8.6](docs/DEVICE_AND_SYSTEM_ARCHITECTURE.md#86-msx-style-edge-fusion--parallax)), an XY pad for fine trim, alpha weight, and emissivity and reflected-temperature sliders.
 * **Telemetry:** battery voltage, charge and charging state; shutter state and temperature; board, Lepton and firmware versions.
+* **Camera files:** check, download and hash the files on the camera's calibration partition (read-only), and use them as calibration. They are specific to your unit, and `manufacturing_data.txt` contains serial numbers, so do not share them.
 * **Snapshots:** each one saves a thermal °C matrix (`.csv`), a colorized thermal image (`.png`) and the visual frame (`.jpg`).
 
 ### Screenshots
@@ -172,8 +174,9 @@ All taken on real hardware. Device serial numbers are masked.
 | Symptom | Fix |
 | :--- | :--- |
 | `No USB backend available` / `Failed to connect` | Windows: WinUSB is not installed on all three interfaces (see §3). Linux: check the udev rule and `lsusb \| grep 09cb`. |
-| `iAP2 link handshake timed out` | The 5-second firmware watchdog expired before identification finished. Power-cycle the case and start the app straight away. |
+| `iAP2 link handshake timed out` | The 5-second firmware watchdog expired before identification finished. The app reopens the connection for up to 20 s by itself. If it still fails, the case has stopped answering: power-cycle it and try again. |
 | Stream starts, then freezes after a few frames | The EP `0x83` FileIO endpoint is not being drained (see [docs §6.5](docs/DEVICE_AND_SYSTEM_ARCHITECTURE.md#65-preventing-pipeline-stalls-draining-ep-0x83)). The app does this itself and reconnects after 5 s without frames. If it keeps happening, run with `--debug` and open an issue. |
+| A download says `file already open on the sled` | An earlier transfer was cut off. Power-cycle the camera. |
 | Temperatures look offset | Hold the shutter closed until the banner turns green, or adjust *Temp Offset*. |
 | Thermal and visual views don't line up | Drag the MSX alignment XY pad; right-click it to reset. |
 
@@ -194,6 +197,9 @@ All taken on real hardware. Device serial numbers are masked.
 ├── flir_usb.py               # Streamer: transport selection, worker, drain and watchdog threads, mock stream
 ├── winusb_backend.py         # Native Windows WinUSB backend (ctypes, overlapped I/O)
 ├── libusb_backend.py         # PyUSB / libusb backend (Linux / macOS)
+├── sled_files.py             # Known files on the camera, saving them, using them as calibration
+├── gui_files.py              # Camera Files dialog
+├── mock_sled.py              # Synthetic camera files for --mock
 ├── iap2.py                   # iAP2 link-layer framing and handshake state machine
 ├── flir_protocol.py          # Rosebud 0xBEEF frame parser and VoSPI unpacker
 ├── flir_calib.py             # calib.rsc parser, Planck conversion, shutter FFC

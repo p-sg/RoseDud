@@ -3,11 +3,14 @@ RoseDud: PyQt6 thermal & visual viewer for the FLIR One (Gen 1) sled.
 
 Usage:
     python flir_app.py [--mock] [-v | --verbose | --debug] [--calib PATH] [--snapshot-dir PATH]
+    python flir_app.py --fetch NAME [--fetch NAME ...] [--out DIR]
 """
 
 import argparse
+import hashlib
 import logging
 import os
+import struct
 import sys
 import time
 from typing import Tuple, Optional
@@ -24,15 +27,22 @@ from PyQt6.QtGui import QImage, QPixmap, QFont, QIcon
 import qdarkstyle
 
 from flir_calib import FlirCalibration
+from flir_lcf import LensCorrectionMap
 from flir_protocol import RosebudFrame
-from flir_usb import FlirUsbStreamer
+from flir_usb import FileIOFetchError, FlirUsbStreamer
 from iap2 import format_charging_state
+from gui_files import CameraFilesDialog
 from gui_telemetry import VospiTelemetryDialog
 from gui_video import VideoLabel
 from gui_xypad import XYPadWidget
+from sled_files import CalibrationFiles, save_file
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 ASSETS_DIR = os.path.join(APP_DIR, "assets")
+CAMERA_FILES_DIR = os.path.join(APP_DIR, "camera_files")
+# Remembered by "Use as Calibration"; --calib / --lcf override them.
+SETTING_CALIB = "calibration/calib_path"
+SETTING_LCF = "calibration/lcf_path"
 SIDEBAR_MIN_WIDTH = 240
 SIDEBAR_DEFAULT_WIDTH = 290
 
@@ -143,6 +153,7 @@ class FlirViewerApp(QMainWindow):
         self.current_frame: Optional[RosebudFrame] = None
         self._new_frame = False
         self._vospi_dialog: Optional[VospiTelemetryDialog] = None
+        self._files_dialog: Optional[CameraFilesDialog] = None
 
         self.t_min_smooth = 20.0
         self.t_max_smooth = 35.0
@@ -283,6 +294,10 @@ class FlirViewerApp(QMainWindow):
         btn_vospi = QPushButton("VoSPI Telemetry…")
         btn_vospi.clicked.connect(self._open_vospi_telemetry)
         sidebar_layout.addWidget(btn_vospi)
+
+        btn_files = QPushButton("Camera Files…")
+        btn_files.clicked.connect(self._open_camera_files)
+        sidebar_layout.addWidget(btn_files)
             
         # Sled / Device Information Group (hidden until sledInformation is received)
         self.grp_sled_info = QGroupBox("Device Information")
@@ -311,7 +326,9 @@ class FlirViewerApp(QMainWindow):
         self.chk_fusion_factory.setChecked(self.fusion_factory)
         if not self.calib.lcf_loaded:
             self.chk_fusion_factory.setEnabled(False)
-            self.chk_fusion_factory.setToolTip("Needs the lens-correction map: start with --lcf path/to/map.fff")
+            self.chk_fusion_factory.setToolTip(
+                "Needs the lens-correction map: get it with Camera Files…, or start with --lcf"
+            )
         self.chk_fusion_factory.toggled.connect(self._on_fusion_factory_toggled)
         tuning_layout.addWidget(self.chk_fusion_factory)
 
@@ -703,6 +720,51 @@ class FlirViewerApp(QMainWindow):
         self._vospi_dialog.raise_()
         self._vospi_dialog.activateWindow()
 
+    def _open_camera_files(self):
+        if self._files_dialog is None:
+            # Keep synthetic files away from real ones.
+            folder = os.path.join(CAMERA_FILES_DIR, "mock") if self.streamer.mock_mode else CAMERA_FILES_DIR
+            self._files_dialog = CameraFilesDialog(self.streamer, folder, self)
+            self._files_dialog.calibration_ready.connect(self._use_calibration)
+            self._files_dialog.calibration_forgotten.connect(self._forget_calibration)
+        self._files_dialog.show()
+        self._files_dialog.raise_()
+        self._files_dialog.activateWindow()
+
+    def _use_calibration(self, files: CalibrationFiles) -> None:
+        """Switch to the given calibration files now and, for a real sled, at every start."""
+        self.calib.raw_dict.clear()
+        self.calib.load_from_file(files.calib_path)
+        self.slider_fusion_distance.setValue(
+            fusion_slider_from_distance(self.calib.fusion_fix_distance)
+        )
+        if files.lcf_path:
+            self.calib.load_lcf(files.lcf_path)
+            self.chk_fusion_factory.setEnabled(True)
+            self.chk_fusion_factory.setToolTip("")
+            self.chk_fusion_factory.setChecked(True)
+        msg = "Calibration loaded" + (", factory alignment on." if files.lcf_path else ".")
+        if self.streamer.mock_mode:
+            msg += " Not remembered (mock mode)."
+        else:
+            self.settings.setValue(SETTING_CALIB, os.path.abspath(files.calib_path))
+            if files.lcf_path:
+                self.settings.setValue(SETTING_LCF, os.path.abspath(files.lcf_path))
+            else:
+                self.settings.remove(SETTING_LCF)
+            self.settings.sync()
+            msg += " It will be used at every start."
+        logger.info(f"[Notice]: {msg}")
+        self._files_dialog.append_log(msg)
+
+    def _forget_calibration(self) -> None:
+        self.settings.remove(SETTING_CALIB)
+        self.settings.remove(SETTING_LCF)
+        self.settings.sync()
+        self._files_dialog.append_log(
+            "Remembered calibration forgotten; the next start uses the defaults."
+        )
+
     def _update_telemetry(self, frame: Optional[RosebudFrame]):
         if frame is not None:
             self.lbl_frame_idx.setText(f"Frame: #{frame.sequence}")
@@ -857,6 +919,8 @@ class FlirViewerApp(QMainWindow):
 
     def closeEvent(self, event):
         self._save_layout()
+        if self._files_dialog is not None:
+            self._files_dialog.shutdown()
         self.streamer.stop()
         super().closeEvent(event)
 
@@ -864,8 +928,9 @@ class FlirViewerApp(QMainWindow):
 def parse_args(argv=None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description="RoseDud: FLIR One (Gen 1) thermal & visual viewer")
     parser.add_argument("--mock", action="store_true", help="Run with synthetic thermal stream (for offline testing)")
-    parser.add_argument("--calib", type=str, default=os.path.join(APP_DIR, "calib.rsc"),
-                        help="Path to calib.rsc (default: next to this script)")
+    parser.add_argument("--calib", type=str, default=None,
+                        help="Path to calib.rsc (default: the one chosen in Camera Files, "
+                             "else next to this script)")
     parser.add_argument("--lcf", type=str, default="",
                         help="EXPERIMENTAL: path to *_LCFMap.fff for FLIR's lens correction "
                              "(crops about a quarter of the field of view on the Gen 1)")
@@ -877,7 +942,64 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("-v", "--verbose", "--debug", dest="verbose", action="store_true",
                         help="Verbose logging: every iAP2 packet, USB interface details "
                              "(--debug is the same)")
+    parser.add_argument("--fetch", metavar="NAME", action="append",
+                        help="Download a file from the camera and exit, without the GUI "
+                             "(repeatable; --mock serves synthetic files)")
+    parser.add_argument("--out", metavar="DIR", default=None,
+                        help="Where --fetch saves files (default: camera_files/ next to this "
+                             "script, camera_files/mock/ with --mock)")
     return parser.parse_args(argv)
+
+
+def resolve_calibration_paths(
+    args: argparse.Namespace, settings: QSettings
+) -> Tuple[Optional[str], Optional[str]]:
+    """(calib.rsc, LCF map) to load: command line, then remembered, then next to the script."""
+    calib = args.calib or settings.value(SETTING_CALIB, "", type=str)
+    if calib and not os.path.exists(calib):
+        logger.info(f"[Notice]: calibration file not found at {calib}.")
+        calib = ""
+    if not calib and not args.calib:
+        calib = os.path.join(APP_DIR, "calib.rsc")
+    if not calib or not os.path.exists(calib):
+        logger.info("[Notice]: no calibration file; using built-in defaults.")
+        calib = None
+    lcf = args.lcf or settings.value(SETTING_LCF, "", type=str)
+    if lcf and not os.path.exists(lcf):
+        logger.info(f"[Notice]: LCF map not found at {lcf}; continuing without it.")
+        lcf = None
+    if lcf and not args.lcf:
+        # A remembered file that has been damaged since must not keep the app from starting.
+        try:
+            LensCorrectionMap.from_fff(lcf)
+        except (OSError, ValueError, struct.error) as e:
+            logger.warning(f"[Notice]: cannot use the remembered LCF map {lcf}: {e}")
+            lcf = None
+    return calib, lcf or None
+
+
+def run_fetch(args: argparse.Namespace) -> int:
+    """--fetch: download files without the GUI. Returns a process exit code."""
+    out = args.out or (os.path.join(CAMERA_FILES_DIR, "mock") if args.mock else CAMERA_FILES_DIR)
+    streamer = FlirUsbStreamer(mock_mode=args.mock, full_startup=True, debug=args.verbose)
+    if not streamer.connect():
+        logger.error(streamer.error_message)
+        return 1
+    streamer.start()
+    failed = 0
+    try:
+        for name in args.fetch:
+            try:
+                data = streamer.fetch_file(name)
+                path = save_file(out, name, data)
+                sha256 = hashlib.sha256(data).hexdigest()
+                logger.info(f"{name}: {len(data)} bytes, SHA-256 {sha256}, saved to {path}")
+            except (FileIOFetchError, OSError) as e:
+                logger.error(str(e))
+                failed += 1
+    finally:
+        streamer.stop()
+    return 1 if failed else 0
 
 
 def configure_logging(verbose: bool = False) -> int:
@@ -932,15 +1054,14 @@ def main():
     # The frames are tiny (80x60 thermal, 640x480 visual): OpenCV's default pool (one
     # worker per CPU) burns far more CPU coordinating than it saves.
     cv2.setNumThreads(1)
+    if args.fetch:
+        sys.exit(run_fetch(args))
     set_windows_app_id()
     
-    if not os.path.exists(args.calib):
-        logger.info(f"[Notice]: calibration file not found at {args.calib}; using built-in defaults.")
-    lcf_path = args.lcf if args.lcf and os.path.exists(args.lcf) else None
-    if args.lcf and lcf_path is None:
-        logger.info(f"[Notice]: LCF map not found at {args.lcf}; continuing without it.")
+    settings = QSettings("RoseDud", "RoseDud")
+    calib_path, lcf_path = resolve_calibration_paths(args, settings)
     calib = FlirCalibration(
-        args.calib if os.path.exists(args.calib) else None,
+        calib_path,
         lcf_path=lcf_path,
         mode="shutter_offset" if args.radiometry == "shutter-offset" else "auto",
     )
@@ -963,7 +1084,8 @@ def main():
     # Apply a nice modern dark theme using qdarkstyle
     app.setStyleSheet(qdarkstyle.load_stylesheet(qt_api='pyqt6'))
     
-    viewer = FlirViewerApp(streamer=streamer, calib=calib, snapshot_dir=args.snapshot_dir)
+    viewer = FlirViewerApp(streamer=streamer, calib=calib, snapshot_dir=args.snapshot_dir,
+                           settings=settings)
     viewer.show()
     sys.exit(app.exec())
 
