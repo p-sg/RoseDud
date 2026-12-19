@@ -474,10 +474,17 @@ On the Gen 1 the map is mostly a zoom of about 1.34 × 1.39 (it keeps roughly x 
 ### 8.6 MSX-Style Edge Fusion & Parallax
 The thermal and visual lenses sit a few millimeters apart, so the two images need aligning.
 
-What the app does today (`flir_app.py`, `_generate_msx_fusion`):
-1. Places the 640×480 visual frame on the upscaled thermal canvas with FLIR's factory alignment below, plus a manual XY trim from the UI's XY pad.
-2. Takes a **Laplacian** edge map of its luminance, then scales and lightly blurs it.
-3. Darkens and brightens the colorized thermal image along those edges.
+Both MSX modes first place the 640×480 visual frame on the upscaled thermal canvas with FLIR's factory alignment below, plus a manual XY trim from the UI's XY pad.
+
+**MSX Edge Fusion** (`image_fusion.py`, `msx_edge_fusion`):
+1. Takes a **Laplacian** edge map of its luminance, then scales and lightly blurs it.
+2. Darkens and brightens the colorized thermal image along those edges.
+
+**MSX FLIR-Style** (`image_fusion.py`, `msx_detail_fusion`) follows the method of FLIR's phone app:
+
+$$D = \operatorname{clamp}(Y_{vis} - \operatorname{blur}_{5\times5}(Y_{vis}),\ -128,\ 127), \qquad Y = \operatorname{clamp}(Y_{thm} + \alpha D,\ 16,\ 235)$$
+
+The blur is a plain 5 × 5 box average in output pixels, and the colorized thermal image keeps its Cb and Cr. FLIR's default strength is α = 2, which is also the starting value of the **MSX Strength** slider. $Y_{thm}$ is BT.601 video-range luma. Whether FLIR uses full-range or video-range luma for the visual image is not confirmed; RoseDud uses the JPEG's full range.
 
 #### Factory alignment
 `calib.rsc` contains factory fusion constants. The model below is how FLIR's own software uses them; it was checked against live captures at 0.5, 1 and 1.2 m. `FlirCalibration.fusion_pan` and `FlirCalibration.get_fusion_affine_matrix` implement it.

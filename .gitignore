@@ -5,6 +5,9 @@ __pycache__/
 venv/
 .pytest_cache/
 
+# IDE
+.vscode/
+
 # Captured output
 snapshots/
 

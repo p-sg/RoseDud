@@ -417,6 +417,8 @@ class RosebudFrame:
     temps_calibrated: bool = True
     # True when thermal_celsius was geometrically remapped by the LCF map.
     lcf_applied: bool = False
+    # FlirCalibration.conversion_parameters() at the time thermal_celsius was computed.
+    conversion: Dict[str, Any] = field(default_factory=dict)
     min_temp_c: float = 0.0
     max_temp_c: float = 0.0
     center_temp_c: float = 0.0
@@ -530,6 +532,7 @@ class RosebudParser:
             temps_calibrated = not row_b.get("shutter_temp_at_last_ffc_is_placeholder", False)
         else:
             temps_calibrated = self.calib.shutter_offset_calibrated
+        conversion = self.calib.conversion_parameters()
         thermal_celsius = self.calib.raw_to_celsius(thermal_matrix)
 
         # Optional (experimental) lens correction: geometry of the temperature image
@@ -579,6 +582,7 @@ class RosebudParser:
             housing_temp_k=housing_temp_k,
             temps_calibrated=temps_calibrated,
             lcf_applied=lcf_applied,
+            conversion=conversion,
             # Keep the ffc daemon JSON state (FFC_RAD_VALID, …) for shutter calibration.
             ffc_state=metadata.get("ffcState", "unknown"),
             timestamp_notified=float(metadata.get("usbNotifiedTimestamp", 0.0)),

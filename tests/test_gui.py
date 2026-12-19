@@ -84,7 +84,7 @@ def test_render_all_modes_and_snapshot(viewer, tmp_path):
     viewer.current_frame = frame
     viewer._save_snapshot()
     names = sorted(p.suffix for p in tmp_path.iterdir())
-    assert names == [".csv", ".jpg", ".png"]
+    assert names == [".csv", ".jpg", ".json", ".png", ".png"]
 
 
 def test_manual_shutter_ffc_prompt(viewer):
