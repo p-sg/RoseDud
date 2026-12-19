@@ -239,6 +239,19 @@ class FlirCalibration:
 
     # ------------------------------------------------------------ conversion --
 
+    def conversion_parameters(self) -> Dict[str, Any]:
+        """Everything raw_to_celsius uses right now, so raw counts can be converted again later."""
+        r, b, f, gain, offset = self._curve()
+        eps, tau = self._environment()
+        return {
+            "curve": "rbfo" if self.using_rbfo else MODE_SHUTTER_OFFSET,
+            "R": r, "B": b, "F": f, "gain": gain, "offset": offset,
+            "emissivity": eps,
+            "transmission": tau,
+            "reflected_temp_k": float(self.reflected_temp_k),
+            "atmospheric_temp_k": float(self.atmospheric_temp_k),
+        }
+
     @staticmethod
     def _planck(temp_k, r: float, b: float, f: float):
         tk = np.asarray(temp_k, dtype=np.float64)

@@ -144,14 +144,22 @@ By default the console shows only connection status, notices and warnings. `--ve
 `calib.rsc` is not included in this repository: it is FLIR's factory file and is specific to each unit. You can get your own over USB: click **Camera Files…**, then **Download All** and **Use as Calibration** (see also [§8.3](docs/DEVICE_AND_SYSTEM_ARCHITECTURE.md#83-calibrsc-constants)). Temperatures do not need it: they use the RBFO values the camera reports in its telemetry. It supplies the MSX fusion values and the Planck constants for the shutter-offset fallback; without it, built-in defaults are used.
 
 ### Features
-* **View modes:** Thermal, Visual, Dual side-by-side, MSX-style edge fusion (a Laplacian edge overlay), and Alpha blend.
+* **View modes:** Thermal, Visual, Dual side-by-side, MSX-style edge fusion (a Laplacian edge overlay), Alpha blend, and FLIR-style MSX (visual detail added to the brightness, with a strength slider; see [docs §8.6](docs/DEVICE_AND_SYSTEM_ARCHITECTURE.md#86-msx-style-edge-fusion--parallax)).
 * **Palettes:** Ironbow, Inferno, Turbo, Jet, Hot, White-Hot, Black-Hot, Ocean.
-* **Spot metering:** hover readout plus automatic min, max and center markers. Readings are in °F by default; tick *Celsius Units* to switch.
+* **Spot metering:** hover readout, a box with the max (red) and min (blue) temperatures and matching dots on the image, and a center spot. *Show Markers* turns all but the hover readout off. Readings are in °F by default; tick *Celsius Units* to switch.
 * **Shutter calibration:** when prompted, slide the shutter closed and hold it until the banner turns green, then release it. The Lepton recalibrates itself against the shutter. Until it has done so once after power-up, readings are marked *uncal* (see [docs §8.4](docs/DEVICE_AND_SYSTEM_ARCHITECTURE.md#84-shutter-based-offset-calibration-ffc)).
 * **Tuning:** visual/thermal alignment from the factory fusion values in `calib.rsc`, applied with a fusion-distance slider (needs the lens-correction map, from *Camera Files* or `--lcf`; see [docs §8.6](docs/DEVICE_AND_SYSTEM_ARCHITECTURE.md#86-msx-style-edge-fusion--parallax)), an XY pad for fine trim, alpha weight, and emissivity and reflected-temperature sliders.
 * **Telemetry:** battery voltage, charge and charging state; shutter state and temperature; board, Lepton and firmware versions.
 * **Camera files:** check, download and hash the files on the camera's calibration partition (read-only), and use them as calibration. They are specific to your unit, and `manufacturing_data.txt` contains serial numbers, so do not share them.
-* **Snapshots:** each one saves a thermal °C matrix (`.csv`), a colorized thermal image (`.png`) and the visual frame (`.jpg`).
+* **Snapshots:** each one saves these files with a shared timestamp. *Include Markers in Saved Images* decides whether the view has the readout box and dots; the hover readout is never saved.
+
+  | File | Contents |
+  | :--- | :--- |
+  | `view_*.png` | The current view mode as shown on screen |
+  | `thermal_*.csv` | 80 × 60 temperatures in the unit selected in the app |
+  | `raw_*.png` | The sensor's raw 14-bit counts as a 16-bit image (no lens correction) |
+  | `visual_*.jpg` | The visual frame |
+  | `snapshot_*.json` | Time, unit, view mode, palette, color range, emissivity, fusion settings, calibration and shutter state, and the constants that convert the raw counts to temperatures |
 
 ### Screenshots
 
@@ -199,6 +207,9 @@ All taken on real hardware. Device serial numbers are masked.
 ├── libusb_backend.py         # PyUSB / libusb backend (Linux / macOS)
 ├── sled_files.py             # Known files on the camera, saving them, using them as calibration
 ├── gui_files.py              # Camera Files dialog
+├── gui_overlay.py            # Readout box, markers and cursor readout
+├── image_fusion.py           # Palettes and fusion modes (FLIR-style MSX, edge MSX, alpha blend)
+├── snapshot.py               # Snapshot files and JSON sidecar
 ├── mock_sled.py              # Synthetic camera files for --mock
 ├── iap2.py                   # iAP2 link-layer framing and handshake state machine
 ├── flir_protocol.py          # Rosebud 0xBEEF frame parser and VoSPI unpacker

@@ -13,7 +13,7 @@ import os
 import struct
 import sys
 import time
-from typing import Tuple, Optional
+from typing import Any, Dict, Tuple, Optional
 import numpy as np
 import cv2
 
@@ -31,11 +31,20 @@ from flir_lcf import LensCorrectionMap
 from flir_protocol import RosebudFrame
 from flir_usb import FileIOFetchError, FlirUsbStreamer
 from iap2 import format_charging_state
+from image_fusion import (
+    COLORMAPS, MSX_DEFAULT_STRENGTH, alpha_blend, apply_palette, msx_detail_fusion, msx_edge_fusion,
+    msx_usable,
+)
 from gui_files import CameraFilesDialog
+from gui_overlay import (
+    COLD_COLOR, HOT_COLOR, draw_center_spot, draw_cursor_readout, draw_readout_box, draw_spot_marker,
+    frame_dual_view, pane_at, view_panes,
+)
 from gui_telemetry import VospiTelemetryDialog
 from gui_video import VideoLabel
 from gui_xypad import XYPadWidget
 from sled_files import CalibrationFiles, save_file
+from snapshot import save_snapshot
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 ASSETS_DIR = os.path.join(APP_DIR, "assets")
@@ -47,18 +56,6 @@ SIDEBAR_MIN_WIDTH = 240
 SIDEBAR_DEFAULT_WIDTH = 290
 
 logger = logging.getLogger("rosedud.app")
-
-# Color palettes
-COLORMAPS = [
-    ("Ironbow", "ironbow"),
-    ("Inferno", cv2.COLORMAP_INFERNO),
-    ("Turbo", cv2.COLORMAP_TURBO),
-    ("Jet / Rainbow", cv2.COLORMAP_JET),
-    ("Hot", cv2.COLORMAP_HOT),
-    ("White-Hot", "whitehot"),
-    ("Black-Hot", "blackhot"),
-    ("Ocean", cv2.COLORMAP_OCEAN)
-]
 
 # Fusion distance slider: positions are inverse distance in steps of 1/300 m^-1, so
 # 30 = 10 m, 100 = 3 m, 3000 = 0.1 m (parallax grows with 1/d, so this spacing is even).
@@ -90,35 +87,13 @@ VIEW_MODES = [
     "Visual View",
     "Dual Side-by-Side",
     "MSX Edge Fusion",
-    "Alpha Blend Fusion"
+    "Alpha Blend Fusion",
+    "MSX FLIR-Style",
 ]
+MODE_THERMAL, MODE_VISUAL, MODE_DUAL, MODE_MSX_EDGE, MODE_ALPHA, MODE_MSX_DETAIL = range(6)
 
-def generate_ironbow_lut() -> np.ndarray:
-    points = [
-        (0.00, (0, 0, 0)),
-        (0.15, (80, 0, 40)),
-        (0.35, (180, 20, 100)),
-        (0.60, (20, 40, 220)),
-        (0.80, (0, 180, 255)),
-        (0.95, (200, 255, 255)),
-        (1.00, (255, 255, 255))
-    ]
-    lut = np.zeros((256, 1, 3), dtype=np.uint8)
-    for i in range(256):
-        pos = i / 255.0
-        for j in range(len(points) - 1):
-            p0, c0 = points[j]
-            p1, c1 = points[j + 1]
-            if p0 <= pos <= p1:
-                t = (pos - p0) / (p1 - p0)
-                b = int(c0[0] + t * (c1[0] - c0[0]))
-                g = int(c0[1] + t * (c1[1] - c0[1]))
-                r = int(c0[2] + t * (c1[2] - c0[2]))
-                lut[i, 0] = [b, g, r]
-                break
-    return lut
-
-IRONBOW_LUT = generate_ironbow_lut()
+MSX_SLIDER_SCALE = 10  # slider steps per unit of MSX strength
+MSX_SLIDER_MAX = 60
 
 
 class FlirViewerApp(QMainWindow):
@@ -140,7 +115,9 @@ class FlirViewerApp(QMainWindow):
         self.view_mode_idx = 0
         self.temp_unit_celsius = False
         self.show_crosshairs = True
+        self.markers_in_saved = True
         self.alpha_blend_weight = 0.55
+        self.msx_strength = MSX_DEFAULT_STRENGTH
         self.msx_offset_x = 0
         self.msx_offset_y = 0
         # Factory alignment from calib.rsc; the XY pad adds a manual trim on top. The
@@ -152,6 +129,8 @@ class FlirViewerApp(QMainWindow):
         self.cursor_y = -1
         self.current_frame: Optional[RosebudFrame] = None
         self._new_frame = False
+        # True while the dual view on screen leaves a strip for the readout box.
+        self._canvas_framed = False
         self._vospi_dialog: Optional[VospiTelemetryDialog] = None
         self._files_dialog: Optional[CameraFilesDialog] = None
 
@@ -255,10 +234,20 @@ class FlirViewerApp(QMainWindow):
         self.chk_celsius.toggled.connect(self._on_celsius_toggled)
         sidebar_layout.addWidget(self.chk_celsius)
         
-        self.chk_crosshairs = QCheckBox("Show Spot Crosshairs")
+        self.chk_crosshairs = QCheckBox("Show Markers")
+        self.chk_crosshairs.setToolTip("Max / min readout box, hot and cold spots, center spot")
         self.chk_crosshairs.setChecked(True)
         self.chk_crosshairs.toggled.connect(self._on_crosshairs_toggled)
         sidebar_layout.addWidget(self.chk_crosshairs)
+
+        self.chk_save_markers = QCheckBox("Include Markers in Saved Images")
+        self.chk_save_markers.setToolTip(
+            "Draw the markers and the readout box into saved pictures. "
+            "The mouse cursor readout is never saved."
+        )
+        self.chk_save_markers.setChecked(self.markers_in_saved)
+        self.chk_save_markers.toggled.connect(self._on_save_markers_toggled)
+        sidebar_layout.addWidget(self.chk_save_markers)
         
         btn_snapshot = QPushButton("Take Snapshot")
         btn_snapshot.clicked.connect(self._save_snapshot)
@@ -349,6 +338,14 @@ class FlirViewerApp(QMainWindow):
         self.pad_msx.positionChanged.connect(self._on_msx_pad_changed)
         tuning_layout.addWidget(self.pad_msx, alignment=Qt.AlignmentFlag.AlignHCenter)
         
+        self.lbl_msx_strength = QLabel(f"MSX Strength (FLIR-Style): {self.msx_strength:.1f}")
+        tuning_layout.addWidget(self.lbl_msx_strength)
+        self.slider_msx_strength = QSlider(Qt.Orientation.Horizontal)
+        self.slider_msx_strength.setRange(0, MSX_SLIDER_MAX)
+        self.slider_msx_strength.setValue(int(round(self.msx_strength * MSX_SLIDER_SCALE)))
+        self.slider_msx_strength.valueChanged.connect(self._on_msx_strength_changed)
+        tuning_layout.addWidget(self.slider_msx_strength)
+
         self.lbl_alpha = QLabel(f"Alpha Blend Weight: {self.alpha_blend_weight}")
         tuning_layout.addWidget(self.lbl_alpha)
         self.slider_alpha = QSlider(Qt.Orientation.Horizontal)
@@ -406,6 +403,10 @@ class FlirViewerApp(QMainWindow):
         self.fusion_distance_m = fusion_distance_from_slider(val)
         self.lbl_fusion_distance.setText(f"Fusion Distance: {format_distance(self.fusion_distance_m)}")
         
+    def _on_msx_strength_changed(self, val):
+        self.msx_strength = val / MSX_SLIDER_SCALE
+        self.lbl_msx_strength.setText(f"MSX Strength (FLIR-Style): {self.msx_strength:.1f}")
+
     def _on_alpha_changed(self, val):
         self.alpha_blend_weight = val / 100.0
         self.lbl_alpha.setText(f"Alpha Blend Weight: {self.alpha_blend_weight:.2f}")
@@ -434,6 +435,9 @@ class FlirViewerApp(QMainWindow):
     def _on_crosshairs_toggled(self, checked):
         self.show_crosshairs = checked
 
+    def _on_save_markers_toggled(self, checked):
+        self.markers_in_saved = checked
+
     def _on_mouse_move(self, x, y):
         # We need to map UI label coordinates to the actual image coordinates
         if self.video_label.pixmap():
@@ -450,51 +454,26 @@ class FlirViewerApp(QMainWindow):
             scaled_y = y - y_off
             
             mode = self.view_mode_idx
-            orig_w = 960 if mode == 2 else 480
+            orig_w = 960 if mode == MODE_DUAL else 480
             orig_h = 640
             
             if pix_w > 0 and pix_h > 0:
                 self.cursor_x = int(scaled_x * (orig_w / pix_w))
                 self.cursor_y = int(scaled_y * (orig_h / pix_h))
 
+    def _in_unit(self, temp_c):
+        """Celsius value or array -> the unit chosen in the GUI."""
+        return temp_c if self.temp_unit_celsius else temp_c * 1.8 + 32.0
+
     def _format_temp(self, temp_c: float) -> str:
-        if self.temp_unit_celsius:
-            return f"{temp_c:.1f} C"
-        else:
-            temp_f = (temp_c * 1.8) + 32.0
-            return f"{temp_f:.1f} F"
-
-    def _apply_colormap(self, temp_c_matrix: np.ndarray, t_min: float, t_max: float) -> np.ndarray:
-        norm = np.clip((temp_c_matrix - t_min) / max(0.5, (t_max - t_min)), 0.0, 1.0)
-        u8_gray = (norm * 255.0).astype(np.uint8)
-        
-        palette_type = COLORMAPS[self.colormap_idx][1]
-        if palette_type == "ironbow":
-            colored = cv2.applyColorMap(u8_gray, IRONBOW_LUT)
-        elif palette_type == "whitehot":
-            colored = cv2.cvtColor(u8_gray, cv2.COLOR_GRAY2BGR)
-        elif palette_type == "blackhot":
-            colored = cv2.cvtColor(255 - u8_gray, cv2.COLOR_GRAY2BGR)
-        else:
-            colored = cv2.applyColorMap(u8_gray, palette_type)
-        return colored
-
-    def _generate_msx_fusion(self, thermal_color: np.ndarray, visual_bgr: np.ndarray) -> np.ndarray:
-        vis_resized = cv2.resize(visual_bgr, (thermal_color.shape[1], thermal_color.shape[0]))
-        vis_gray = cv2.cvtColor(vis_resized, cv2.COLOR_BGR2GRAY)
-        edges = cv2.Laplacian(vis_gray, cv2.CV_16S, ksize=3)
-        edges = cv2.convertScaleAbs(edges, alpha=1.5)
-        edges = cv2.GaussianBlur(edges, (3, 3), 0)
-        edge_3c = cv2.cvtColor(edges, cv2.COLOR_GRAY2BGR) / 255.0
-        fused = np.clip(thermal_color.astype(np.float32) * (1.0 - 0.5 * edge_3c) + (edge_3c * 255.0 * 0.4), 0, 255).astype(np.uint8)
-        return fused
+        return f"{self._in_unit(temp_c):.1f} {'C' if self.temp_unit_celsius else 'F'}"
 
     def _render_key(self) -> tuple:
         """Everything besides the frame that changes the rendered picture."""
         size = self.video_label.size()
         return (
             self.view_mode_idx, self.colormap_idx, self.temp_unit_celsius,
-            self.show_crosshairs, self.alpha_blend_weight,
+            self.show_crosshairs, self.alpha_blend_weight, self.msx_strength,
             self.msx_offset_x, self.msx_offset_y,
             self.fusion_factory, self.fusion_distance_m,
             self.cursor_x, self.cursor_y, size.width(), size.height(),
@@ -507,6 +486,7 @@ class FlirViewerApp(QMainWindow):
         self._new_frame = frame is not None
         if frame is not None:
             self.current_frame = frame
+            self._take_frame(frame)
 
             # FPS Calculation
             self.fps_counter += 1
@@ -544,12 +524,11 @@ class FlirViewerApp(QMainWindow):
 
     def _thermal_pixel(self, cursor_x: int, cursor_y: int) -> Tuple[int, int]:
         """Canvas cursor position -> (x, y) in the 60x80 rotated thermal image."""
-        # In side-by-side mode the right half is the visual image; map it
-        # back onto the same thermal pixel as the left half.
-        img_x = cursor_x % 480
-        thm_px_x = int(np.clip(img_x / (480.0 / 60.0), 0, 59))
-        thm_px_y = int(np.clip(cursor_y / (640.0 / 80.0), 0, 79))
-        return thm_px_x, thm_px_y
+        # In side-by-side mode the right image is the visual one. It maps onto the same
+        # thermal pixels as the left one.
+        panes = view_panes(self.view_mode_idx == MODE_DUAL, self._canvas_framed)
+        pane = next((p for p in reversed(panes) if cursor_x >= p.x), panes[0])
+        return pane.thermal_pixel(cursor_x, cursor_y)
 
     def _visual_alignment_matrix(self, visual_shape: Tuple[int, ...]) -> Optional[np.ndarray]:
         """
@@ -574,20 +553,36 @@ class FlirViewerApp(QMainWindow):
         m[1, 2] += self.msx_offset_y
         return m
 
+    def _take_frame(self, frame: RosebudFrame) -> None:
+        """State that advances once per camera frame, however often the picture is redrawn."""
+        # Smooth the color range. 0.3/frame matches the old feel, when the range was
+        # nudged by 0.15 on every ~2.5 UI redraws per frame.
+        self.t_min_smooth = 0.7 * self.t_min_smooth + 0.3 * float(np.min(frame.thermal_celsius))
+        self.t_max_smooth = 0.7 * self.t_max_smooth + 0.3 * float(np.max(frame.thermal_celsius))
+
+        # Shutter-offset fallback: re-estimate its offset from each new closed-shutter
+        # frame after a valid FFC (no effect on the RBFO path).
+        ffc_state = (frame.ffc_state or "").upper()
+        shutter_closed = (frame.shutter_state or "").lower() in ("closed", "ffc")
+        if shutter_closed and ("VALID" in ffc_state or "APPROX" in ffc_state):
+            self.calib.perform_ffc(frame.thermal_raw, frame.shutter_temp_k)
+
+        # Gen 1 shutter is manual (no actuator), prompt when the Lepton wants an FFC.
+        self._update_ffc_shutter_prompt(frame)
+
     def _render_cv2(self, frame: RosebudFrame) -> np.ndarray:
+        """The picture on screen."""
+        self._canvas_framed = self.show_crosshairs and self.view_mode_idx == MODE_DUAL
+        return self._draw_overlays(self._compose_view(frame), frame, self.show_crosshairs, cursor=True)
+
+    def _render_for_saving(self, frame: RosebudFrame) -> np.ndarray:
+        """The current view as saved files show it: markers per the toggle, never the cursor."""
+        return self._draw_overlays(self._compose_view(frame), frame, self.markers_in_saved, cursor=False)
+
+    def _compose_view(self, frame: RosebudFrame) -> np.ndarray:
+        """The current view mode's picture without any overlay."""
         temp_c = cv2.rotate(frame.thermal_celsius, cv2.ROTATE_90_CLOCKWISE)
-        raw_thm = cv2.rotate(frame.thermal_raw, cv2.ROTATE_90_CLOCKWISE)
-        
-        frame_min = float(np.min(temp_c))
-        frame_max = float(np.max(temp_c))
-        # Smooth the color range once per camera frame (re-renders of the same frame,
-        # e.g. on mouse moves, leave it alone). 0.3/frame matches the old feel, when
-        # the range was nudged by 0.15 on every ~2.5 UI redraws per frame.
-        if self._new_frame:
-            self.t_min_smooth = 0.7 * self.t_min_smooth + 0.3 * frame_min
-            self.t_max_smooth = 0.7 * self.t_max_smooth + 0.3 * frame_max
-        
-        thermal_80x60 = self._apply_colormap(temp_c, self.t_min_smooth, self.t_max_smooth)
+        thermal_80x60 = apply_palette(temp_c, self.t_min_smooth, self.t_max_smooth, self.colormap_idx)
         thermal_upscaled = cv2.resize(thermal_80x60, (480, 640), interpolation=cv2.INTER_CUBIC)
         
         visual_img = frame.visual_image
@@ -599,74 +594,61 @@ class FlirViewerApp(QMainWindow):
             if visual_img.shape[:2] != (640, 480):
                 visual_img = cv2.resize(visual_img, (480, 640))
                 
+        coverage = None
         if frame.visual_image is not None:
             M = self._visual_alignment_matrix(visual_img.shape)
             if M is not None:
+                coverage = cv2.warpAffine(np.full(visual_img.shape[:2], 255, np.uint8), M, (480, 640),
+                                          flags=cv2.INTER_NEAREST)
                 visual_img = cv2.warpAffine(visual_img, M, (480, 640))
             
         mode = self.view_mode_idx
-        if mode == 0:
-            main_canvas = thermal_upscaled.copy()
-            active_w, active_h = 480, 640
-        elif mode == 1:
-            main_canvas = visual_img.copy()
-            active_w, active_h = 480, 640
-        elif mode == 2:
-            main_canvas = np.hstack([thermal_upscaled, visual_img])
-            active_w, active_h = 960, 640
-        elif mode == 3:
-            main_canvas = self._generate_msx_fusion(thermal_upscaled, visual_img)
-            active_w, active_h = 480, 640
-        else:
-            main_canvas = cv2.addWeighted(
-                thermal_upscaled, self.alpha_blend_weight,
-                visual_img, 1.0 - self.alpha_blend_weight, 0
+        if mode == MODE_THERMAL:
+            return thermal_upscaled
+        if mode == MODE_VISUAL:
+            return visual_img
+        if mode == MODE_DUAL:
+            return np.hstack([thermal_upscaled, visual_img])
+        if mode == MODE_MSX_EDGE:
+            return msx_edge_fusion(thermal_upscaled, visual_img, msx_usable(coverage))
+        if mode == MODE_MSX_DETAIL:
+            return msx_detail_fusion(thermal_upscaled, visual_img, self.msx_strength, msx_usable(coverage))
+        return alpha_blend(thermal_upscaled, visual_img, self.alpha_blend_weight)
+
+    def _draw_overlays(self, canvas: np.ndarray, frame: RosebudFrame,
+                       markers: bool, cursor: bool) -> np.ndarray:
+        """Draw the readouts over a composed view (which may be modified), same size."""
+        temp_c = cv2.rotate(frame.thermal_celsius, cv2.ROTATE_90_CLOCKWISE)
+        uncal = "" if frame.temps_calibrated else " uncal"
+        dual = self.view_mode_idx == MODE_DUAL
+        framed = markers and dual
+        if framed:
+            canvas = frame_dual_view(canvas)
+        panes = view_panes(dual, framed)
+
+        if markers and self.view_mode_idx != MODE_VISUAL:
+            thermal = panes[0]
+            min_y, min_x = np.unravel_index(np.argmin(temp_c), temp_c.shape)
+            max_y, max_x = np.unravel_index(np.argmax(temp_c), temp_c.shape)
+            draw_spot_marker(canvas, thermal.point(min_x, min_y), COLD_COLOR)
+            draw_spot_marker(canvas, thermal.point(max_x, max_y), HOT_COLOR)
+            draw_center_spot(
+                canvas, (thermal.x + thermal.w // 2, thermal.y + thermal.h // 2),
+                f"CTR: {self._format_temp(frame.center_temp_c)}" + (" (uncal)" if uncal else ""),
             )
-            active_w, active_h = 480, 640
-            
-        if self.show_crosshairs and mode != 1:
-            min_loc = np.unravel_index(np.argmin(temp_c), temp_c.shape)
-            max_loc = np.unravel_index(np.argmax(temp_c), temp_c.shape)
-            
-            scale_x = 480.0 / 60.0
-            scale_y = 640.0 / 80.0
-            
-            max_pt = (int((max_loc[1] + 0.5) * scale_x), int((max_loc[0] + 0.5) * scale_y))
-            min_pt = (int((min_loc[1] + 0.5) * scale_x), int((min_loc[0] + 0.5) * scale_y))
-            center_pt = (240, 320)
-            
-            uncal = "" if frame.temps_calibrated else " (uncal)"
-            self._draw_crosshair(main_canvas, max_pt, (0, 0, 255), f"MAX: {self._format_temp(frame_max)}{uncal}")
-            self._draw_crosshair(main_canvas, min_pt, (255, 255, 0), f"MIN: {self._format_temp(frame_min)}{uncal}")
-            self._draw_crosshair(main_canvas, center_pt, (255, 255, 255), f"CTR: {self._format_temp(frame.center_temp_c)}{uncal}")
+            draw_readout_box(
+                canvas, self._format_temp(float(temp_c[max_y, max_x])) + uncal,
+                self._format_temp(float(temp_c[min_y, min_x])) + uncal, strip=framed,
+            )
 
-        # Shutter-offset fallback: re-estimate its offset from each new closed-shutter
-        # frame after a valid FFC (no effect on the RBFO path). The UI redraws faster
-        # than frames arrive, so feed each frame once.
-        ffc_state = (frame.ffc_state or "").upper()
-        shutter_closed = (frame.shutter_state or "").lower() in ("closed", "ffc")
-        if self._new_frame and shutter_closed and ("VALID" in ffc_state or "APPROX" in ffc_state):
-            self.calib.perform_ffc(frame.thermal_raw, frame.shutter_temp_k)
-
-        # Gen 1 shutter is manual (no actuator); prompt when the Lepton wants an FFC.
-        self._update_ffc_shutter_prompt(frame)
-
-        if 0 <= self.cursor_x < active_w and 0 <= self.cursor_y < active_h:
-            thm_px_x, thm_px_y = self._thermal_pixel(self.cursor_x, self.cursor_y)
-            spot_temp = temp_c[thm_px_y, thm_px_x]
-            
-            cv2.drawMarker(main_canvas, (self.cursor_x, self.cursor_y), (0, 255, 0), cv2.MARKER_TILTED_CROSS, 20, 2)
-            cv2.circle(main_canvas, (self.cursor_x, self.cursor_y), 8, (0, 255, 0), 1)
-            
-            uncal = "" if frame.temps_calibrated else " uncal"
-            txt = f"{self._format_temp(spot_temp)}{uncal} (raw: {raw_thm[thm_px_y, thm_px_x]})"
-            (tw, th), _ = cv2.getTextSize(txt, cv2.FONT_HERSHEY_SIMPLEX, 0.5, 2)
-            bx, by = self.cursor_x + 12, max(25, self.cursor_y - 12)
-            cv2.rectangle(main_canvas, (bx - 4, by - th - 4), (bx + tw + 4, by + 6), (20, 20, 20), -1)
-            cv2.rectangle(main_canvas, (bx - 4, by - th - 4), (bx + tw + 4, by + 6), (0, 255, 0), 1)
-            cv2.putText(main_canvas, txt, (bx, by), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 255, 255), 1, cv2.LINE_AA)
-
-        return main_canvas
+        if cursor:
+            pane = pane_at(panes, self.cursor_x, self.cursor_y)
+            if pane is not None:
+                x, y = pane.thermal_pixel(self.cursor_x, self.cursor_y)
+                raw = cv2.rotate(frame.thermal_raw, cv2.ROTATE_90_CLOCKWISE)[y, x]
+                draw_cursor_readout(canvas, (self.cursor_x, self.cursor_y),
+                                    f"{self._format_temp(temp_c[y, x])}{uncal} (raw: {raw})")
+        return canvas
 
     def _update_ffc_shutter_prompt(self, frame: RosebudFrame) -> None:
         """Banner prompting a manual shutter close when an FFC is needed."""
@@ -703,12 +685,6 @@ class FlirViewerApp(QMainWindow):
             f"color: white; background-color: {color}; padding: 5px; border-radius: 5px;"
         )
         warn.show()
-
-    def _draw_crosshair(self, img: np.ndarray, pt: Tuple[int, int], color: Tuple[int, int, int], label: str) -> None:
-        x, y = pt
-        cv2.drawMarker(img, (x, y), color, cv2.MARKER_CROSS, 16, 2)
-        cv2.putText(img, label, (x + 10, y + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 0, 0), 3, cv2.LINE_AA)
-        cv2.putText(img, label, (x + 10, y + 4), cv2.FONT_HERSHEY_SIMPLEX, 0.42, color, 1, cv2.LINE_AA)
 
     def _open_vospi_telemetry(self):
         if self._vospi_dialog is None:
@@ -896,26 +872,68 @@ class FlirViewerApp(QMainWindow):
             if not self.grp_sled_info.isHidden():
                 self.grp_sled_info.hide()
 
+    def _snapshot_info(self, frame: RosebudFrame) -> Dict[str, Any]:
+        """Sidecar contents. Temperatures are in the GUI's unit unless the name ends in _k."""
+        def temp(temp_c) -> float:
+            return round(float(self._in_unit(float(temp_c))), 3)
+
+        row_a = (frame.telemetry or {}).get("row_a") or {}
+        row_b = (frame.telemetry or {}).get("row_b") or {}
+        conversion = frame.conversion or self.calib.conversion_parameters()
+        return {
+            "frame_sequence": frame.sequence,
+            "view_mode": VIEW_MODES[self.view_mode_idx],
+            "palette": COLORMAPS[self.colormap_idx][0],
+            "markers_in_view": self.markers_in_saved and self.view_mode_idx != MODE_VISUAL,
+            "temperature_unit": "C" if self.temp_unit_celsius else "F",
+            "color_range": {"min": temp(self.t_min_smooth), "max": temp(self.t_max_smooth)},
+            "min_temp": temp(np.min(frame.thermal_celsius)),
+            "max_temp": temp(np.max(frame.thermal_celsius)),
+            "center_temp": temp(frame.center_temp_c),
+            "emissivity": conversion["emissivity"],
+            "reflected_temp": temp(conversion["reflected_temp_k"] - 273.15),
+            "fusion": {
+                "factory_alignment": bool(self.fusion_factory and self.calib.lcf_loaded),
+                "distance_m": round(self.fusion_distance_m, 3),
+                "trim_px": [self.msx_offset_x, self.msx_offset_y],
+                "msx_strength": self.msx_strength,
+                "alpha_blend_weight": self.alpha_blend_weight,
+            },
+            # The lens correction is in the temperatures and the view, not in the raw counts.
+            "lcf_applied": frame.lcf_applied,
+            "calibration": {
+                "calibrated": frame.temps_calibrated,
+                "conversion": conversion,
+                "telemetry_rbfo": row_b.get("rbfo"),
+            },
+            "ffc": {
+                "state": frame.ffc_state,
+                "lepton_state": row_a.get("ffc_state"),
+                "desired": row_a.get("ffc_desired"),
+                "shutter_state": frame.shutter_state,
+                "shutter_temp_k": frame.shutter_temp_k,
+            },
+            "raw_counts_layout": "uint16, sensor frame rotated 90 degrees clockwise (portrait)",
+        }
+
     def _save_snapshot(self) -> None:
-        if self.current_frame is None:
+        frame = self.current_frame
+        if frame is None:
             return
-        os.makedirs(self.snapshot_dir, exist_ok=True)
-        ts = time.strftime("%Y%m%d_%H%M%S")
-        
-        temp_c = cv2.rotate(self.current_frame.thermal_celsius, cv2.ROTATE_90_CLOCKWISE)
-        csv_path = os.path.join(self.snapshot_dir, f"thermal_{ts}.csv")
-        np.savetxt(csv_path, temp_c, delimiter=",", fmt="%.2f")
-        
-        thm_color = self._apply_colormap(temp_c, self.t_min_smooth, self.t_max_smooth)
-        thm_path = os.path.join(self.snapshot_dir, f"thermal_{ts}.png")
-        cv2.imwrite(thm_path, cv2.resize(thm_color, (480, 640), interpolation=cv2.INTER_CUBIC))
-        
-        if self.current_frame.visual_image is not None:
-            vis = cv2.rotate(self.current_frame.visual_image, cv2.ROTATE_90_CLOCKWISE)
-            vis_path = os.path.join(self.snapshot_dir, f"visual_{ts}.jpg")
-            cv2.imwrite(vis_path, vis)
-            
-        logger.info(f"[Snapshot Saved]: {csv_path}, {thm_path}")
+        visual = frame.visual_image
+        try:
+            files = save_snapshot(
+                self.snapshot_dir,
+                view=self._render_for_saving(frame),
+                temperatures=self._in_unit(cv2.rotate(frame.thermal_celsius, cv2.ROTATE_90_CLOCKWISE)),
+                raw_counts=cv2.rotate(frame.thermal_raw, cv2.ROTATE_90_CLOCKWISE),
+                visual=None if visual is None else cv2.rotate(visual, cv2.ROTATE_90_CLOCKWISE),
+                info=self._snapshot_info(frame),
+            )
+        except OSError as e:
+            logger.error(f"[Snapshot Failed]: {e}")
+            return
+        logger.info(f"[Snapshot Saved]: {self.snapshot_dir}: {', '.join(files.values())}")
 
     def closeEvent(self, event):
         self._save_layout()

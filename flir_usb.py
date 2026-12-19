@@ -576,6 +576,7 @@ class FlirUsbStreamer:
 
             scene_c = 22.0 + warm_spot + gradient + noise
             thermal_raw = mock_calib.celsius_to_raw(scene_c)
+            conversion = self.calib.conversion_parameters()
             thermal_celsius = self.calib.raw_to_celsius(thermal_raw)
 
             vis_img = np.zeros((480, 640, 3), dtype=np.uint8)
@@ -594,6 +595,7 @@ class FlirUsbStreamer:
                 sequence=frame_idx,
                 thermal_raw=thermal_raw,
                 thermal_celsius=thermal_celsius,
+                conversion=conversion,
                 visual_image=vis_img,
                 metadata={
                     "shutterState": "open",
