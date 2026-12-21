@@ -16,8 +16,8 @@ import zlib
 from dataclasses import dataclass, field
 from typing import List, Optional, Tuple
 
-from flir_calib import FlirCalibration
-from flir_lcf import LensCorrectionMap
+from rosedud.calib import FlirCalibration
+from rosedud.lcf import LensCorrectionMap
 
 CALIB_NAME = "calib.rsc"
 CAMERA_ZIP_NAME = "CameraFiles.zip"

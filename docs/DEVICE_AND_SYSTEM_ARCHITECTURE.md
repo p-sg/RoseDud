@@ -268,8 +268,8 @@ Useful in the Linux shell:
 ## 6. USB Bring-up: How the PC Host Talks to the Device
 
 ### 6.1 Host Driver Binding
-* **Windows**: the interfaces are Vendor-Specific (`0xFF`), so Windows binds only the generic composite parent (`usbccgp`). Use **Zadig** to bind **WinUSB** to each of the three child interfaces (MI_00, MI_01, MI_02). `winusb_backend.py` then opens each one by its device-interface GUID (listed in the README).
-* **Linux**: no kernel driver claims the interfaces, so `libusb_backend.py` (PyUSB) can claim them directly. You only need a udev rule for non-root access (see the README).
+* **Windows**: the interfaces are Vendor-Specific (`0xFF`), so Windows binds only the generic composite parent (`usbccgp`). Use **Zadig** to bind **WinUSB** to each of the three child interfaces (MI_00, MI_01, MI_02). `rosedud/usb/winusb.py` then opens each one by its device-interface GUID (listed in the README).
+* **Linux**: no kernel driver claims the interfaces, so `rosedud/usb/libusb.py` (PyUSB) can claim them directly. You only need a udev rule for non-root access (see the README).
 
 ### 6.2 Beating the 5-Second Firmware Watchdog
 `usbiap2_poc` starts a 5-second timer when it boots. If no host completes iAP2 identification within that window, the daemon resets its session, and the handshake has to be retried (power-cycling the device always works). The host therefore starts the handshake as soon as interface 0 can be opened (`WinUsbTransport.connect` retries the open every 100 ms).
@@ -307,7 +307,7 @@ After step 6 the host ACKs every data packet. The device then sends JSON status 
 The single most important rule for a stable stream:
 * After `SET_INTERFACE(1,1)`, the firmware keeps writing status and file messages to the FileIO endpoint (EP `0x83` IN).
 * If the host reads only the frame endpoint (EP `0x85`), the EP `0x83` gadget buffer fills, `usbiap2_poc` blocks on `write()`, and **frame streaming stalls**.
-* Fix: `flir_usb.py` runs a background thread that reads and discards EP `0x83` every 100 ms. A second watchdog reconnects if no frame arrives for 5 s.
+* Fix: `rosedud/usb/streamer.py` runs a background thread that reads and discards EP `0x83` every 100 ms. A second watchdog reconnects if no frame arrives for 5 s.
 
 ### 6.6 JSON Messages on the Control Session
 Once the command session is up, the device sends UTF-8 JSON objects of the form `{"type": ..., "data": {...}}` inside iAP2 payloads. The ones seen so far:
@@ -392,7 +392,7 @@ Every frame transmitted over **Endpoint `0x85` Bulk IN** conforms to the proprie
      * Bytes `0..1`: Packet ID (low 12 bits = line number: 0–59 image rows, 60–62 telemetry; ID `xFxx` = discard packet).
      * Bytes `2..3`: CRC-16.
      * Bytes `4..163`: 160 bytes of pixel data ($80 \text{ pixels} \times 2 \text{ bytes}$, Big-Endian `uint16`).
-   * The Python parser (`flir_protocol.py`) strips the 4-byte header from packets 0–59 and reshapes the raw bytes into an $80 \times 60$ `uint16` array.
+   * The Python parser (`rosedud/protocol.py`) strips the 4-byte header from packets 0–59 and reshapes the raw bytes into an $80 \times 60$ `uint16` array.
 2. **Visual Segment (offset `28 + thermal_len`, length `visual_len`)**:
    * A standard JPEG / JFIF visual image ($640 \times 480$), decoded directly with OpenCV `cv2.imdecode`.
 3. **Metadata Segment (offset `28 + thermal_len + visual_len`, length `metadata_len`)**:
@@ -406,7 +406,7 @@ Every frame transmitted over **Endpoint `0x85` Bulk IN** conforms to the proprie
        "usbEnqueuedTimestamp": 1431448200.125
      }
      ```
-   * Keys the parser reads (`flir_protocol.py`): `shutterState` (`open` / `closed`), `shutterTemperature` (K), `fpaTemperature` (K), `housingTemperature` (K), `ffcState`, `usbNotifiedTimestamp`, `usbEnqueuedTimestamp`. Any other keys are kept in `RosebudFrame.metadata`.
+   * Keys the parser reads (`rosedud/protocol.py`): `shutterState` (`open` / `closed`), `shutterTemperature` (K), `fpaTemperature` (K), `housingTemperature` (K), `ffcState`, `usbNotifiedTimestamp`, `usbEnqueuedTimestamp`. Any other keys are kept in `RosebudFrame.metadata`.
    * `ffcState` takes the `ffc` daemon's states: `FFC_INVALID`, `FFC_PROGRESS`, `FFC_RAD_APPROX`, `FFC_RAD_VALID`, `FFC_VALID_IMG`, `FFC_DESIRED`. The app treats anything containing `VALID` or `APPROX` as calibrated.
 
 ---
@@ -417,7 +417,7 @@ Every frame transmitted over **Endpoint `0x85` Bulk IN** conforms to the proprie
 The Gen 1's Lepton outputs 14-bit sensor counts, not temperature: they are **not** centikelvin (Lepton 3.5 "TLinear" mode does not apply here). After the Lepton's own flat-field correction (FFC) against the closed shutter, though, those counts sit on a radiometric curve that the sled writes to the Lepton and that the Lepton reports back in VoSPI telemetry Row B.
 
 ### 8.2 Row B RBFO (Default Conversion)
-Row B words 3–10 carry the Lepton's RBFO parameters (R, B, F, O), which are specific to each unit. For every frame, `FlirCalibration` (`flir_calib.py`) takes them from the parsed telemetry and converts:
+Row B words 3–10 carry the Lepton's RBFO parameters (R, B, F, O), which are specific to each unit. For every frame, `FlirCalibration` (`rosedud/calib.py`) takes them from the parsed telemetry and converts:
 
 $$S = \text{raw} - O \qquad T_{\text{K}} = \frac{B}{\ln\left(\frac{R}{S_{\text{obj}}} + F\right)} \qquad T_{^\circ\text{C}} = T_{\text{K}} - 273.15$$
 
@@ -430,6 +430,14 @@ With $\varepsilon = 1$ and $\tau = 1$, $S_{\text{obj}} = S$.
 Why this curve: at every FFC, Row B word 1 equals ⌊RBFO(shutter temperature)⌋ exactly, and the mean of a closed-shutter frame converts back to the shutter temperature within about 0.1 °C.
 
 The curve only applies after the Lepton's first FFC since power-up (until then Row B word 2 holds a 300.00 K placeholder). Before it, readings were about 20 °C off in a live capture, so the app marks them *uncal*.
+
+### 8.2.1 Radiometric JPEG
+
+Take Snapshot can also write `radiometric_*.jpg` when *Save Radiometric JPEG* is ticked. The file is a normal JPEG of the composed view without overlays, plus the public FLIR APP1 / FFF records that hold the thermal counts and conversion constants. RoseDud maps its curve onto the form those readers use (`R1`, `B`, `F`, `R2 = 1`, and an offset of the opposite sign), including the shutter-offset fallback. Serial-number fields are left empty, Make/Model name the FLIR ONE Gen 1, and Software is `RoseDud`. Temperatures that another tool reports follow the constants stored in that file.
+
+* **Counts:** the 60 × 80 portrait frame with each pixel repeated 2 × 2, giving the 120 × 160 size of FLIR's own Gen 1 files. The counts are not interpolated, because that would lower the peak of small hot spots. If the lens correction was on for the frame, the counts are lens-corrected too (unlike `raw_*.png`).
+* **Atmosphere:** RoseDud does not model the air between the camera and the object, so the atmospheric alpha and beta constants are stored as 0. Readers then use a transmission of 1 at any distance.
+* **Uncalibrated frames:** no radiometric JPEG is written until the temperatures are calibrated; the log says so.
 
 > **Accuracy caveat:** this has been checked against two references only: a wall near room temperature (within about 0.1 °C) and an ice bath (about 1.5 °C high with $\varepsilon = 1$, about 0.5 °C with $\varepsilon = 0.96$; that figure depends on the assumed emissivity and reflected temperature). It has not been checked against a blackbody or above room temperature, and drift between shutter cycles has not been measured. Treat readings as approximate (a degree or two).
 
@@ -469,18 +477,18 @@ How FLIR's own software applies it:
 
 On the Gen 1 the map is mostly a zoom of about 1.34 × 1.39 (it keeps roughly x 8–52 and y 12–69 of the 60 × 80 frame) plus a rotation of about 0.45°, with at most about 1 pixel of non-linear distortion. Applying it therefore discards about a quarter of the field of view, although the raw image is usable to its edges. FLIR's current software does not support the Gen 1, so whether the portrait frame is the sensor frame rotated clockwise (as the app shows it) or counter-clockwise is not confirmed; RoseDud uses clockwise.
 
-`flir_lcf.py` implements this. It is off by default; *Camera Files → Use as Calibration* or `--lcf path/to/map.fff` turns it on. It remaps the temperature image only; the raw counts stay as the sensor delivered them.
+`rosedud/lcf.py` implements this. It is off by default; *Camera Files → Use as Calibration* or `--lcf path/to/map.fff` turns it on. It remaps the temperature image only; the raw counts stay as the sensor delivered them.
 
 ### 8.6 MSX-Style Edge Fusion & Parallax
 The thermal and visual lenses sit a few millimeters apart, so the two images need aligning.
 
 Both MSX modes first place the 640×480 visual frame on the upscaled thermal canvas with FLIR's factory alignment below, plus a manual XY trim from the UI's XY pad.
 
-**MSX Edge Fusion** (`image_fusion.py`, `msx_edge_fusion`):
+**MSX Edge Fusion** (`rosedud/fusion.py`, `msx_edge_fusion`):
 1. Takes a **Laplacian** edge map of its luminance, then scales and lightly blurs it.
 2. Darkens and brightens the colorized thermal image along those edges.
 
-**MSX FLIR-Style** (`image_fusion.py`, `msx_detail_fusion`) follows the method of FLIR's phone app:
+**MSX FLIR-Style** (`rosedud/fusion.py`, `msx_detail_fusion`) follows the method of FLIR's phone app:
 
 $$D = \operatorname{clamp}(Y_{vis} - \operatorname{blur}_{5\times5}(Y_{vis}),\ -128,\ 127), \qquad Y = \operatorname{clamp}(Y_{thm} + \alpha D,\ 16,\ 235)$$
 

@@ -5,8 +5,8 @@ import os
 import numpy as np
 import pytest
 
-from flir_calib import MODE_SHUTTER_OFFSET, FlirCalibration
-from flir_protocol import rbfo_counts
+from rosedud.calib import MODE_SHUTTER_OFFSET, FlirCalibration
+from rosedud.protocol import rbfo_counts
 
 CALIB_PATH = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "calib.rsc")
 

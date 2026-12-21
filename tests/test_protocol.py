@@ -5,8 +5,8 @@ import zlib
 
 import numpy as np
 
-from flir_calib import FlirCalibration
-from flir_protocol import EXPECTED_THERMAL_SIZE, VOSPI_PACKET_SIZE, RosebudParser
+from rosedud.calib import FlirCalibration
+from rosedud.protocol import EXPECTED_THERMAL_SIZE, VOSPI_PACKET_SIZE, RosebudParser
 
 
 def make_thermal(row_order=range(60), discard_before=None):

@@ -6,7 +6,7 @@ import json
 import os
 import time
 from datetime import datetime
-from typing import Any, Dict, Optional
+from typing import Any, Callable, Dict, Optional
 
 import cv2
 import numpy as np
@@ -40,12 +40,14 @@ def save_snapshot(
     visual: Optional[np.ndarray],
     info: Dict[str, Any],
     when: Optional[float] = None,
+    write_radiometric: Optional[Callable[[str], bool]] = None,
 ) -> Dict[str, str]:
     """
     Save the files of one snapshot and return their names by kind. All images are portrait:
     ``temperatures`` in the unit named by ``info``, ``raw_counts`` as uint16, ``visual`` as
     the camera sent it (no alignment) or None. ``info`` goes into the sidecar, which is
-    written last, so a sidecar means the snapshot is complete.
+    written last, so a sidecar means the snapshot is complete. ``write_radiometric`` writes
+    the optional radiometric JPEG to the path it is given and returns True on success.
     """
     os.makedirs(folder, exist_ok=True)
     when = time.time() if when is None else when
@@ -61,6 +63,11 @@ def save_snapshot(
     if visual is not None:
         files["visual"] = f"visual_{stamp}.jpg"
         _write_image(os.path.join(folder, files["visual"]), visual)
+
+    if write_radiometric is not None:
+        name = f"radiometric_{stamp}.jpg"
+        if write_radiometric(os.path.join(folder, name)):
+            files["radiometric"] = name
 
     sidecar = {
         "software": "RoseDud",

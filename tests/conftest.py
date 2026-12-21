@@ -1,7 +1,7 @@
 import os
 import sys
 
-# Run Qt headless and make the top-level modules importable.
+# Run Qt headless and make the repo root (and the rosedud package) importable.
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 

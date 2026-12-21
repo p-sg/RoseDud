@@ -4,8 +4,8 @@ import struct
 
 import pytest
 
-from flir_calib import FlirCalibration
-from flir_protocol import (
+from rosedud.calib import FlirCalibration
+from rosedud.protocol import (
     EXPECTED_THERMAL_SIZE,
     VOSPI_PACKET_SIZE,
     RosebudParser,
@@ -16,7 +16,7 @@ from flir_protocol import (
     format_temp_k,
     telemetry_display_rows,
 )
-from iap2 import format_charging_state
+from rosedud.usb.iap2 import format_charging_state
 from test_protocol import make_packet, make_thermal
 
 

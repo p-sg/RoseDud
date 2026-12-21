@@ -10,7 +10,7 @@ import time
 from ctypes import wintypes
 from typing import Optional, Callable
 
-from iap2 import (
+from rosedud.usb.iap2 import (
     EP_FILEIO_IN,
     EP_FRAME_IN,
     EP_IAP2_IN,

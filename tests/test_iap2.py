@@ -5,7 +5,7 @@ import queue
 import struct
 
 from conftest import SAMPLE_SLED_INFO
-from iap2 import (
+from rosedud.usb.iap2 import (
     LINK_DETECT,
     IAP2LinkManager,
     build_stop_ea_session_message,

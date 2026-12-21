@@ -12,7 +12,7 @@ import threading
 import time
 import zlib
 from dataclasses import dataclass
-from typing import Callable, List, Optional, Tuple
+from typing import List, Optional, Tuple
 
 logger = logging.getLogger("rosedud.iap2")
 

@@ -12,18 +12,18 @@ import zipfile
 import numpy as np
 import pytest
 
-import sled_files
-import winusb_backend
-from flir_lcf import build_synthetic_fff
-from flir_usb import FileIOFetchCancelled, FileIOFetchError, FlirUsbStreamer
-from iap2 import (
+import rosedud.usb.files as sled_files
+import rosedud.usb.winusb as winusb_backend
+from rosedud.lcf import build_synthetic_fff
+from rosedud.usb.streamer import FileIOFetchCanceled, FileIOFetchError, FlirUsbStreamer
+from rosedud.usb.iap2 import (
     IAP2LinkManager,
     is_valid_sled_filename,
     make_iap2_packet,
     pack_ea_payload,
     parse_iap2_packet,
 )
-from mock_sled import (
+from rosedud.usb.mock import (
     MOCK_MAP_NAME, MockSledTransport, build_mock_calib, build_mock_files,
 )
 from test_logging import _run_startup, _startup_packets
@@ -93,7 +93,7 @@ def test_gives_up_after_the_attempt_limit(sled, monkeypatch):
 
 def test_cancel_closes_the_file_and_frees_the_channel(sled):
     cancel = threading.Event()
-    with pytest.raises(FileIOFetchCancelled):
+    with pytest.raises(FileIOFetchCanceled):
         sled.fetch_file("data.bin", cancel=cancel, progress=lambda _n: cancel.set())
     assert _no_open_streams(sled)
     assert len(sled.fetch_file("data.bin")) == 10000
@@ -363,7 +363,7 @@ def test_prepare_calibration_failures(tmp_path):
 # ---------------------------------------------------------------------- CLI --
 
 def test_cli_fetch_mock(tmp_path):
-    import flir_app
+    import rosedud.app as flir_app
 
     args = flir_app.parse_args(["--mock", "--fetch", "version.txt", "--out", str(tmp_path)])
     assert flir_app.run_fetch(args) == 0
@@ -378,8 +378,8 @@ def test_cli_fetch_mock(tmp_path):
 def gui(tmp_path, monkeypatch):
     from PyQt6.QtCore import QSettings
     from PyQt6.QtWidgets import QApplication
-    import flir_app
-    from flir_calib import FlirCalibration
+    import rosedud.app as flir_app
+    from rosedud.calib import FlirCalibration
 
     app = QApplication.instance() or QApplication(sys.argv)
     monkeypatch.setattr(flir_app, "CAMERA_FILES_DIR", str(tmp_path / "camera_files"))
@@ -451,12 +451,12 @@ def test_dialog_check_manual_name_and_cancel(gui):
     dialog.btn_all.click()
     dialog.btn_cancel.click()
     pump(lambda: not dialog.busy)
-    assert "Cancelled." in dialog.log.toPlainText()
+    assert "Canceled." in dialog.log.toPlainText()
     assert "Downloaded" not in _status(dialog).values()
 
 
 def test_calibration_is_remembered_and_forgotten(gui, tmp_path):
-    import flir_app
+    import rosedud.app as flir_app
 
     viewer, dialog, _pump = gui
     _write(tmp_path / "real", build_mock_files(), "CameraFiles.zip")

@@ -11,10 +11,10 @@ from PyQt6.QtCore import QSettings, QSize  # noqa: E402
 from PyQt6.QtWidgets import QApplication  # noqa: E402
 
 from conftest import SAMPLE_SLED_INFO  # noqa: E402
-import flir_app  # noqa: E402
-from flir_app import SIDEBAR_MIN_WIDTH, VIEW_MODES, FlirViewerApp  # noqa: E402
-from flir_calib import FlirCalibration  # noqa: E402
-from flir_usb import FlirUsbStreamer  # noqa: E402
+import rosedud.app as flir_app  # noqa: E402
+from rosedud.app import SIDEBAR_MIN_WIDTH, VIEW_MODES, FlirViewerApp  # noqa: E402
+from rosedud.calib import FlirCalibration  # noqa: E402
+from rosedud.usb.streamer import FlirUsbStreamer  # noqa: E402
 
 
 def _temp_settings(tmp_path):
@@ -291,7 +291,7 @@ def test_fusion_slider_maps_inverse_distance():
 
 def _zoom_lcf(k: float):
     """Synthetic LCF map: a zoom about the portrait frame center (corrected -> raw)."""
-    from flir_lcf import LensCorrectionMap
+    from rosedud.lcf import LensCorrectionMap
 
     xs = np.arange(13) * 59 / 11
     ys = np.arange(18) * 79 / 16

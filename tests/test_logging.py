@@ -8,7 +8,7 @@ import time
 import pytest
 
 from conftest import SAMPLE_SLED_INFO
-from iap2 import (
+from rosedud.usb.iap2 import (
     IAP2LinkManager,
     make_iap2_packet,
     pack_config_packet,
@@ -144,7 +144,7 @@ def clean_rosedud_logger():
     [([], False), (["--verbose"], True), (["-v"], True), (["--debug"], True)],
 )
 def test_verbose_and_debug_select_debug_level(argv, verbose, clean_rosedud_logger):
-    import flir_app
+    import rosedud.app as flir_app
 
     args = flir_app.parse_args(argv)
     assert args.verbose is verbose
@@ -154,7 +154,7 @@ def test_verbose_and_debug_select_debug_level(argv, verbose, clean_rosedud_logge
 
 
 def test_configure_logging_adds_one_handler(clean_rosedud_logger):
-    import flir_app
+    import rosedud.app as flir_app
 
     before = len(clean_rosedud_logger.handlers)
     flir_app.configure_logging(False)

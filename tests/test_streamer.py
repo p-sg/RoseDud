@@ -2,8 +2,8 @@
 
 import time
 
-from flir_calib import FlirCalibration
-from flir_usb import FlirUsbStreamer
+from rosedud.calib import FlirCalibration
+from rosedud.usb.streamer import FlirUsbStreamer
 
 
 def test_mock_stream_produces_plausible_temperatures():

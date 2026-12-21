@@ -15,8 +15,8 @@ from typing import Dict, Optional
 
 import numpy as np
 
-from flir_lcf import build_synthetic_fff
-from iap2 import is_valid_sled_filename, pack_fileio_packet
+from rosedud.lcf import build_synthetic_fff
+from rosedud.usb.iap2 import is_valid_sled_filename, pack_fileio_packet
 
 MOCK_MAP_NAME = "mock_LCFMap.fff"
 

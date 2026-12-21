@@ -5,8 +5,8 @@ import struct
 import numpy as np
 import pytest
 
-from flir_calib import FlirCalibration
-from flir_lcf import (
+from rosedud.calib import FlirCalibration
+from rosedud.lcf import (
     LensCorrectionMap,
     build_synthetic_fff,
     decode_lcf_grid,
