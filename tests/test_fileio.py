@@ -8,8 +8,8 @@ import time
 
 import pytest
 
-from flir_usb import FileIOFetchError, FlirUsbStreamer
-from iap2 import (
+from rosedud.usb.streamer import FileIOFetchError, FlirUsbStreamer
+from rosedud.usb.iap2 import (
     CONFIG_HEADER_SIZE,
     CONFIG_MAGIC,
     FILEIO_HEADER_SIZE,
@@ -39,7 +39,7 @@ def test_send_open_file_refuses_non_read_modes():
 
 
 def test_control_builders_use_ea_prefix_and_0x1cc():
-    from iap2 import send_open_file_chunks
+    from rosedud.usb.iap2 import send_open_file_chunks
 
     open_pl = send_open_file("calib.rsc")
     assert open_pl[:2] == struct.pack(">H", 1)  # EA session prefix

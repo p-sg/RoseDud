@@ -12,7 +12,7 @@ from typing import Optional, Dict, Any, Tuple
 import numpy as np
 import cv2
 
-from flir_calib import FlirCalibration
+from rosedud.calib import FlirCalibration
 
 
 # Protocol Constants

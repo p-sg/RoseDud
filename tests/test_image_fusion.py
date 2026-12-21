@@ -4,7 +4,7 @@ import cv2
 import numpy as np
 import pytest
 
-from image_fusion import (
+from rosedud.fusion import (
     COLORMAPS, IRONBOW_LUT, MSX_BORDER_MARGIN, alpha_blend, apply_palette, msx_detail_fusion,
     msx_edge_fusion, msx_usable,
 )

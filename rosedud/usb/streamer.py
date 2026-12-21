@@ -15,9 +15,9 @@ from typing import Callable, List, Optional, Protocol
 import cv2
 import numpy as np
 
-from flir_calib import FlirCalibration
-from flir_protocol import RosebudParser, RosebudFrame
-from iap2 import (
+from rosedud.calib import FlirCalibration
+from rosedud.protocol import RosebudParser, RosebudFrame
+from rosedud.usb.iap2 import (
     FILEIO_HEADER_SIZE,
     FILEIO_MAX_PAYLOAD,
     FileIOPacket,
@@ -52,7 +52,7 @@ class FileIOFetchError(RuntimeError):
         self.retryable = retryable
 
 
-class FileIOFetchCancelled(FileIOFetchError):
+class FileIOFetchCanceled(FileIOFetchError):
     """Raised when the caller cancels a transfer."""
 
 
@@ -70,7 +70,7 @@ class FileProbeResult:
 def _create_transport(log_fn=None, full_startup: bool = True, debug: bool = False) -> Optional[UsbTransport]:
     if sys.platform == "win32":
         try:
-            from winusb_backend import WinUsbTransport
+            from rosedud.usb.winusb import WinUsbTransport
             t = WinUsbTransport(log_fn=log_fn, full_startup=full_startup, debug=debug)
             if t.is_available():
                 return t
@@ -78,7 +78,7 @@ def _create_transport(log_fn=None, full_startup: bool = True, debug: bool = Fals
             pass
         return None
     try:
-        from libusb_backend import LibUsbTransport
+        from rosedud.usb.libusb import LibUsbTransport
         t = LibUsbTransport(log_fn=log_fn, full_startup=full_startup)
         if t.is_available():
             return t
@@ -132,7 +132,7 @@ class FlirUsbStreamer:
 
     def connect(self, timeout_sec: float = 15.0) -> bool:
         if self.mock_mode:
-            from mock_sled import MockSledTransport
+            from rosedud.usb.mock import MockSledTransport
             self.transport = MockSledTransport()
             self.device_connected = True
             return True
@@ -345,9 +345,9 @@ class FlirUsbStreamer:
         self._fetch_lock.release()
 
     def _check(self, name: str, transport, cancel: Optional[threading.Event]) -> None:
-        """Raise if the caller cancelled or the device went away during a request."""
+        """Raise if the caller canceled or the device went away during a request."""
         if cancel is not None and cancel.is_set():
-            raise FileIOFetchCancelled(f"{name}: cancelled")
+            raise FileIOFetchCanceled(f"{name}: canceled")
         if self.transport is not transport:
             raise FileIOFetchError(f"{name}: device disconnected")
 

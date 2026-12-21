@@ -13,14 +13,14 @@ pytest.importorskip("PyQt6")
 from PyQt6.QtCore import QSettings  # noqa: E402
 from PyQt6.QtWidgets import QApplication  # noqa: E402
 
-import flir_app  # noqa: E402
-import gui_overlay  # noqa: E402
-from flir_app import (  # noqa: E402
+import rosedud.app as flir_app  # noqa: E402
+import rosedud.gui.overlay as gui_overlay  # noqa: E402
+from rosedud.app import (  # noqa: E402
     MODE_ALPHA, MODE_DUAL, MODE_MSX_DETAIL, MODE_THERMAL, MODE_VISUAL, VIEW_MODES, FlirViewerApp,
 )
-from flir_calib import FlirCalibration  # noqa: E402
-from flir_protocol import RosebudFrame  # noqa: E402
-from flir_usb import FlirUsbStreamer  # noqa: E402
+from rosedud.calib import FlirCalibration  # noqa: E402
+from rosedud.protocol import RosebudFrame  # noqa: E402
+from rosedud.usb.streamer import FlirUsbStreamer  # noqa: E402
 
 # Made-up radiometry constants.
 RBFO = {"R": 400000, "B": 1400.0, "F": 1.0, "O": 500.0}
@@ -241,7 +241,7 @@ def test_snapshot_data_and_sidecar(viewer, celsius):
 
 
 def test_snapshots_in_the_same_second_do_not_overwrite(viewer, monkeypatch):
-    monkeypatch.setattr("snapshot.time.time", lambda: 1_700_000_000.0)
+    monkeypatch.setattr("rosedud.capture.snapshot.time.time", lambda: 1_700_000_000.0)
     first, files_1 = _snapshot(viewer)
     second, files_2 = _snapshot(viewer)
     assert not set(files_1.values()) & set(files_2.values())

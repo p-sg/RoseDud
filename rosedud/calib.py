@@ -83,7 +83,7 @@ class FlirCalibration:
         self.lens_zoom: float = 5.7087041
         self.lcf_file_name: Optional[str] = None
 
-        # Optional geometric lens correction (experimental, see flir_lcf.py).
+        # Optional geometric lens correction (experimental, see lcf.py).
         self._lcf = None
         self._lcf_affine: Optional[np.ndarray] = None
         self.lcf_enabled: bool = True
@@ -215,7 +215,7 @@ class FlirCalibration:
             self.J1 = float(m_j1.group(1))
 
     def load_lcf(self, path: str) -> None:
-        from flir_lcf import LensCorrectionMap
+        from rosedud.lcf import LensCorrectionMap
 
         self._lcf = LensCorrectionMap.from_fff(path)
         self._lcf_affine = None

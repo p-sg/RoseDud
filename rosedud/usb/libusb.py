@@ -6,7 +6,7 @@ import logging
 import time
 from typing import Optional
 
-from iap2 import (
+from rosedud.usb.iap2 import (
     EP_FILEIO_IN,
     EP_FRAME_IN,
     EP_IAP2_IN,

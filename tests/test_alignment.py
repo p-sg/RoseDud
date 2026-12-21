@@ -6,7 +6,7 @@ import cv2
 import numpy as np
 import pytest
 
-from flir_calib import FUSION_MAX_DISTANCE_M, FUSION_MIN_DISTANCE_M, FlirCalibration
+from rosedud.calib import FUSION_MAX_DISTANCE_M, FUSION_MIN_DISTANCE_M, FlirCalibration
 
 # Synthetic coefficients (round numbers, not a real unit's).
 SYNTH = {"c0x": -5.0, "c0y": 0.0, "c1x": -17.5, "c1y": -24.6, "mag": 1.25, "rot": -0.5, "fix": 3.0}

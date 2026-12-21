@@ -14,9 +14,9 @@ from PyQt6.QtWidgets import (
     QTableWidgetItem, QVBoxLayout,
 )
 
-from flir_usb import FileIOFetchCancelled, FileIOFetchError, FlirUsbStreamer
-from iap2 import is_valid_sled_filename
-from sled_files import KNOWN_FILES, prepare_calibration, save_file
+from rosedud.usb.streamer import FileIOFetchCanceled, FileIOFetchError, FlirUsbStreamer
+from rosedud.usb.iap2 import is_valid_sled_filename
+from rosedud.usb.files import KNOWN_FILES, prepare_calibration, save_file
 
 COL_NAME, COL_DESC, COL_STATUS, COL_SIZE, COL_SHA = range(5)
 
@@ -47,8 +47,8 @@ class FileTransferThread(QThread):
                     self._probe(name)
                 else:
                     self._download(name)
-            except FileIOFetchCancelled:
-                self.file_status.emit(name, "Cancelled")
+            except FileIOFetchCanceled:
+                self.file_status.emit(name, "Canceled")
                 break
             except (FileIOFetchError, OSError) as e:
                 missing = getattr(e, "code", None) == -2
@@ -58,7 +58,7 @@ class FileTransferThread(QThread):
                 self.file_status.emit(name, "Failed")
                 self.logged.emit(f"{name}: unexpected error: {e}")
         if self.cancel.is_set():
-            self.logged.emit("Cancelled.")
+            self.logged.emit("Canceled.")
 
     def _probe(self, name: str) -> None:
         self.file_status.emit(name, "Checking…")
@@ -83,7 +83,7 @@ class FileTransferThread(QThread):
 
 
 class CameraFilesDialog(QDialog):
-    calibration_ready = pyqtSignal(object)      # sled_files.CalibrationFiles
+    calibration_ready = pyqtSignal(object)      # usb.files.CalibrationFiles
     calibration_forgotten = pyqtSignal()
 
     def __init__(self, streamer: FlirUsbStreamer, folder: str, parent=None):

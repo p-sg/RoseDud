@@ -6,7 +6,7 @@ RoseDud is a pure-USB Python client and PyQt6 viewer for the original **FLIR One
 
 > **The name:** *Rosebud* was FLIR's internal codename for this product (`com.flir.rosebud.*`). The iPhone it was built for is long dead, which made the case a dud. RoseDud makes it useful again.
 
-[![Code: GPL-3.0-or-later](https://img.shields.io/badge/Code-GPL--3.0--or--later-blue.svg)](LICENSE) [![Docs: CC BY-SA 4.0](https://img.shields.io/badge/Docs-CC%20BY--SA%204.0-lightgrey.svg)](docs/LICENSE)
+[![Code: GPL-3.0-or-later](https://img.shields.io/badge/Code-GPL--3.0--or--later-blue.svg)](LICENSE) [![Docs: CC BY-SA 4.0](https://img.shields.io/badge/Docs-CC%20BY--SA%204.0-lightgray.svg)](docs/LICENSE)
 
 | Status | |
 | :--- | :--- |
@@ -151,7 +151,7 @@ By default the console shows only connection status, notices and warnings. `--ve
 * **Tuning:** visual/thermal alignment from the factory fusion values in `calib.rsc`, applied with a fusion-distance slider (needs the lens-correction map, from *Camera Files* or `--lcf`; see [docs §8.6](docs/DEVICE_AND_SYSTEM_ARCHITECTURE.md#86-msx-style-edge-fusion--parallax)), an XY pad for fine trim, alpha weight, and emissivity and reflected-temperature sliders.
 * **Telemetry:** battery voltage, charge and charging state; shutter state and temperature; board, Lepton and firmware versions.
 * **Camera files:** check, download and hash the files on the camera's calibration partition (read-only), and use them as calibration. They are specific to your unit, and `manufacturing_data.txt` contains serial numbers, so do not share them.
-* **Snapshots:** each one saves these files with a shared timestamp. *Include Markers in Saved Images* decides whether the view has the readout box and dots; the hover readout is never saved.
+* **Snapshots:** each one saves these files with a shared timestamp. *Include Markers in Saved Images* decides whether the view has the readout box and dots; the hover readout is never saved. *Save Radiometric JPEG* is off by default; when it is on, Take Snapshot also writes `radiometric_*.jpg`.
 
   | File | Contents |
   | :--- | :--- |
@@ -159,7 +159,8 @@ By default the console shows only connection status, notices and warnings. `--ve
   | `thermal_*.csv` | 80 × 60 temperatures in the unit selected in the app |
   | `raw_*.png` | The sensor's raw 14-bit counts as a 16-bit image (no lens correction) |
   | `visual_*.jpg` | The visual frame |
-  | `snapshot_*.json` | Time, unit, view mode, palette, color range, emissivity, fusion settings, calibration and shutter state, and the constants that convert the raw counts to temperatures |
+  | `snapshot_*.json` | Time, unit, view mode, palette, color range, emissivity, fusion settings, calibration and shutter state, the names of the files saved with it, and the constants that convert the raw counts to temperatures |
+  | `radiometric_*.jpg` | Optional. Opens as a normal photo of the composed view (no overlays). Also carries the portrait thermal counts (each pixel repeated 2 × 2 to 120 × 160, lens-corrected if that is on), the visual camera image when one was present, and the conversion constants. Temperatures in other tools follow those stored constants. Not written until the temperatures are calibrated. |
 
 ### Screenshots
 
@@ -201,19 +202,16 @@ All taken on real hardware. Device serial numbers are masked.
 │   ├── LICENSE               # CC BY-SA 4.0 (documentation and diagrams)
 │   ├── DEVICE_AND_SYSTEM_ARCHITECTURE.md   # Hardware, NAND, firmware and protocol reference
 │   └── images/               # Board layout diagrams (work in progress) and README screenshots
-├── flir_app.py               # PyQt6 viewer (entry point)
-├── flir_usb.py               # Streamer: transport selection, worker, drain and watchdog threads, mock stream
-├── winusb_backend.py         # Native Windows WinUSB backend (ctypes, overlapped I/O)
-├── libusb_backend.py         # PyUSB / libusb backend (Linux / macOS)
-├── sled_files.py             # Known files on the camera, saving them, using them as calibration
-├── gui_files.py              # Camera Files dialog
-├── gui_overlay.py            # Readout box, markers and cursor readout
-├── image_fusion.py           # Palettes and fusion modes (FLIR-style MSX, edge MSX, alpha blend)
-├── snapshot.py               # Snapshot files and JSON sidecar
-├── mock_sled.py              # Synthetic camera files for --mock
-├── iap2.py                   # iAP2 link-layer framing and handshake state machine
-├── flir_protocol.py          # Rosebud 0xBEEF frame parser and VoSPI unpacker
-├── flir_calib.py             # calib.rsc parser, Planck conversion, shutter FFC
+├── flir_app.py               # Launcher (`python flir_app.py`)
+├── rosedud/
+│   ├── app.py                # PyQt6 viewer
+│   ├── calib.py              # calib.rsc parser, Planck conversion, shutter FFC
+│   ├── lcf.py                # Lens-correction map
+│   ├── protocol.py           # Rosebud 0xBEEF frame parser and VoSPI unpacker
+│   ├── fusion.py             # Palettes and fusion modes (FLIR-style MSX, edge MSX, alpha blend)
+│   ├── usb/                  # Streamer, WinUSB / libusb backends, iAP2, camera files, mock sled
+│   ├── gui/                  # Camera Files dialog, overlays, video label, XY pad, telemetry
+│   └── capture/              # Snapshot files, JSON sidecar, radiometric JPEG
 └── tests/                    # pytest suite (runs headless, no hardware needed)
 ```
 

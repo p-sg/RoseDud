@@ -9,7 +9,7 @@ from PyQt6.QtWidgets import (
 )
 from PyQt6.QtCore import Qt
 
-from flir_protocol import RosebudFrame, format_duration_ms, telemetry_display_rows
+from rosedud.protocol import RosebudFrame, format_duration_ms, telemetry_display_rows
 
 
 class VospiTelemetryDialog(QDialog):
